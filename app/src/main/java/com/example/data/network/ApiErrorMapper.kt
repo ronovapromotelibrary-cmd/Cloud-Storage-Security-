@@ -105,7 +105,9 @@ object ApiErrorMapper {
         val missingDeviceRecord = combinedText.contains("device_not_found") ||
           combinedText.contains("device not found") ||
           combinedText.contains("not registered")
-        if (missingDeviceRecord && !isRegistration) {
+        if (missingDeviceRecord && isActivation) {
+          SecurityError.DEVICE_ACTIVATION_FAILED
+        } else if (missingDeviceRecord && !isRegistration) {
           SecurityError.DEVICE_REGISTRATION_FAILED
         } else {
           SecurityError.ENDPOINT_NOT_FOUND
@@ -225,13 +227,17 @@ object ApiErrorMapper {
       ?.trim()
       ?.takeIf { it.isNotBlank() && it.length <= 180 }
     if (jsonMessage != null) {
-      return when (mapped) {
-        SecurityError.ENDPOINT_NOT_FOUND ->
+      return when {
+        mapped == SecurityError.ENDPOINT_NOT_FOUND ->
           if (jsonMessage.contains("HTTP", ignoreCase = true)) jsonMessage
           else "$jsonMessage (HTTP $statusCode). Verify the backend API route."
-        SecurityError.RATE_LIMITED ->
+        mapped == SecurityError.RATE_LIMITED ->
           if (retryAfterHeader != null) "$jsonMessage Retry after ${retryAfterHeader}s."
           else jsonMessage
+        statusCode == 404 && mapped == SecurityError.DEVICE_ACTIVATION_FAILED -> {
+          val routeSuffix = requestInfo?.let { " ($it)" }.orEmpty()
+          "$jsonMessage$routeSuffix"
+        }
         else -> jsonMessage
       }
     }

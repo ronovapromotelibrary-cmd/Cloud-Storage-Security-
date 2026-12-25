@@ -39,6 +39,7 @@ object ApiClientFactory {
     baseUrl: String,
     keyIdentityProvider: KeyIdentityProvider,
     sessionTokenProvider: () -> String?,
+    deviceIdProvider: () -> String? = { null },
   ): SecurityApiService {
     val normalized = requireNotNull(validateAndNormalizeHttpsBaseUrl(baseUrl)) {
       "HTTPS backend URL is required"
@@ -57,7 +58,13 @@ object ApiClientFactory {
       .retryOnConnectionFailure(false)
       .followRedirects(false)
       .followSslRedirects(false)
-      .addInterceptor(RequestSigningInterceptor(keyIdentityProvider, sessionTokenProvider))
+      .addInterceptor(
+        RequestSigningInterceptor(
+          keyIdentityProvider = keyIdentityProvider,
+          sessionTokenProvider = sessionTokenProvider,
+          deviceIdProvider = deviceIdProvider,
+        ),
+      )
       .build()
 
     return Retrofit.Builder()

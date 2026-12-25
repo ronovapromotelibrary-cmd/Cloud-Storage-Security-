@@ -656,6 +656,7 @@ class SecuritySystemUnitTest {
     val interceptor = RequestSigningInterceptor(
       keyIdentityProvider = keys,
       sessionTokenProvider = { "stale-old-token" },
+      deviceIdProvider = { "adev_200c4113d9220e57" },
     )
 
     var capturedRegister: Request? = null
@@ -664,16 +665,46 @@ class SecuritySystemUnitTest {
     ) { req -> capturedRegister = req }
     interceptor.intercept(registerChain)
     assertNull(capturedRegister?.header("Authorization"))
-    assertNotNull(capturedRegister?.header("X-Device-Id"))
+    assertEquals("RNV-DEV-AABBCC112233", capturedRegister?.header("X-Device-Id"))
     assertNotNull(capturedRegister?.header("X-Signature"))
     assertEquals("SHA256withECDSA", capturedRegister?.header("X-Signature-Alg"))
 
     var capturedStatus: Request? = null
     val statusChain = fakeChain(
-      Request.Builder().url("https://ronova.cyou/api/v1/security/devices/RNV-DEV-1/status").build(),
+      Request.Builder().url("https://ronova.cyou/api/v1/security/devices/adev_200c4113d9220e57/status").build(),
     ) { req -> capturedStatus = req }
     interceptor.intercept(statusChain)
     assertEquals("Bearer stale-old-token", capturedStatus?.header("Authorization"))
+    assertEquals("adev_200c4113d9220e57", capturedStatus?.header("X-Device-Id"))
+
+    var capturedChallenge: Request? = null
+    val challengeChain = fakeChain(
+      Request.Builder().url("https://ronova.cyou/api/v1/security/devices/activation-challenge").build(),
+    ) { req -> capturedChallenge = req }
+    interceptor.intercept(challengeChain)
+    assertEquals("adev_200c4113d9220e57", capturedChallenge?.header("X-Device-Id"))
+  }
+
+  @Test
+  fun apiErrorMapperReportsActivationDeviceNotFoundWithRouteContext() {
+    val raw404 = okhttp3.Response.Builder()
+      .request(Request.Builder().url("https://ronova.cyou/api/v1/security/devices/activation-challenge").build())
+      .protocol(Protocol.HTTP_1_1)
+      .code(404)
+      .message("Not Found")
+      .build()
+    val activation404 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        """{"message":"Device not found."}""".toResponseBody("application/json".toMediaType()),
+        raw404,
+      ),
+      fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
+    )
+    assertEquals(SecurityError.DEVICE_ACTIVATION_FAILED, activation404.error)
+    assertEquals(
+      "Device not found. (GET /api/v1/security/devices/activation-challenge)",
+      activation404.detail,
+    )
   }
 
   @Test

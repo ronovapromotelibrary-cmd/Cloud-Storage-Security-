@@ -11,12 +11,16 @@ import java.util.UUID
 class RequestSigningInterceptor(
   private val keyIdentityProvider: KeyIdentityProvider,
   private val sessionTokenProvider: () -> String?,
+  private val deviceIdProvider: () -> String? = { null },
 ) : Interceptor {
 
   override fun intercept(chain: Interceptor.Chain): Response {
     val original = chain.request()
     val timestamp = System.currentTimeMillis()
     val nonce = UUID.randomUUID().toString()
+    val encodedPath = original.url.encodedPath
+    val isRegistrationEndpoint = encodedPath.endsWith("/${SecurityEndpoints.DEVICES_REGISTER}") ||
+      encodedPath.equals("/${SecurityEndpoints.DEVICES_REGISTER}", ignoreCase = true)
 
     val bodyBytes = original.body?.let { body ->
       val buffer = Buffer()
@@ -35,7 +39,7 @@ class RequestSigningInterceptor(
     if (identity != null) {
       val canonical = CryptoUtils.canonicalRequestString(
         method = original.method,
-        encodedPath = original.url.encodedPath,
+        encodedPath = encodedPath,
         timestampEpochMs = timestamp,
         nonce = nonce,
         bodyBytes = bodyBytes,
@@ -44,16 +48,19 @@ class RequestSigningInterceptor(
         keyIdentityProvider.signCanonicalString(canonical)
       }.getOrNull()
 
-      builder.header("X-Device-Id", identity.deviceId)
+      // Use the backend-assigned Device ID (e.g. adev_...) after registration so headers,
+      // paths, queries, and JSON bodies always refer to the same device record.
+      val effectiveDeviceId = if (isRegistrationEndpoint) {
+        identity.deviceId
+      } else {
+        deviceIdProvider()?.takeIf { it.isNotBlank() } ?: identity.deviceId
+      }
+      builder.header("X-Device-Id", effectiveDeviceId)
       if (!signature.isNullOrBlank()) {
         builder.header("X-Signature", signature)
         builder.header("X-Signature-Alg", "SHA256withECDSA")
       }
     }
-
-    val encodedPath = original.url.encodedPath
-    val isRegistrationEndpoint = encodedPath.endsWith("/${SecurityEndpoints.DEVICES_REGISTER}") ||
-      encodedPath.equals("/${SecurityEndpoints.DEVICES_REGISTER}", ignoreCase = true)
 
     if (!isRegistrationEndpoint) {
       val token = sessionTokenProvider()

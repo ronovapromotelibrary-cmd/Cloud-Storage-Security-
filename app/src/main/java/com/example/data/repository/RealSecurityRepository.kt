@@ -49,6 +49,7 @@ class RealSecurityRepository(
       baseUrl = baseUrl,
       keyIdentityProvider = keyIdentityProvider,
       sessionTokenProvider = { secureStorage.loadSessionToken() },
+      deviceIdProvider = { secureStorage.loadDeviceIdentity()?.deviceId },
     )
   },
   private val rootEvaluator: () -> RootCheckResult = { RootDetector.evaluate() },
@@ -215,7 +216,9 @@ class RealSecurityRepository(
     val startMs = clock()
 
     return@withContext try {
-      val response = fetchStatusWithFallback(api, keyInfo.deviceId)
+      val lookupDeviceId = secureStorage.loadDeviceIdentity()?.deviceId?.takeIf { it.isNotBlank() }
+        ?: keyInfo.deviceId
+      val response = fetchStatusWithFallback(api, lookupDeviceId)
       val latency = (clock() - startMs).coerceAtLeast(1L)
       if (!response.isSuccessful) {
         return@withContext ApiErrorMapper.mapHttpFailure(
@@ -228,7 +231,7 @@ class RealSecurityRepository(
           SecurityError.DEVICE_REGISTRATION_FAILED,
           "Backend returned no registration record for this device.",
         )
-      if (body.deviceId.isNotBlank() && body.deviceId != keyInfo.deviceId) {
+      if (body.deviceId.isNotBlank() && body.deviceId != lookupDeviceId && body.deviceId != keyInfo.deviceId) {
         return@withContext SecurityResult.Failure(
           SecurityError.DEVICE_ACTIVATION_FAILED,
           "Backend returned a mismatched Device ID.",
