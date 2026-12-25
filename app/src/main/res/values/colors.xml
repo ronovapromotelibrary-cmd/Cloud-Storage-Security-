@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 1. Primary Brand Colors -->
+    <color name="brand_primary">#FFBF00</color>
+    <color name="brand_primary_hover">#E5AC00</color>
+    <color name="brand_primary_active">#CC9900</color>
+    <color name="brand_on_primary">#FFFFFF</color>
+    <color name="brand_focus_ring">#B48300</color>
+
+    <!-- 2. Background & Surfaces -->
+    <color name="bg_page">#FFFBEB</color>
+    <color name="bg_page_fallback">#FFFEFA</color>
+    <color name="bg_card">#FFFFFF</color>
+    <color name="bg_surface_soft">#FFF8E0</color>
+    <color name="bg_surface_soft_alt">#FFFDF2</color>
+    <color name="bg_surface_hover">#FFF7D1</color>
+    <color name="bg_disabled">#EFE4B8</color>
+    <color name="bg_modal_overlay">#7A1C1500</color>
+
+    <!-- 3. Text Colors -->
+    <color name="text_primary">#1C1500</color>
+    <color name="text_secondary">#3F3106</color>
+    <color name="text_muted">#6B5416</color>
+    <color name="text_link">#7A5500</color>
+    <color name="text_link_hover">#593D00</color>
+    <color name="text_placeholder">#8A7230</color>
+    <color name="text_disabled">#9E8B57</color>
+
+    <!-- 4. Borders & Dividers -->
+    <color name="border_card">#EAD89B</color>
+    <color name="border_input">#DFC87C</color>
+    <color name="divider_color">#EFE0AE</color>
+    <color name="border_hover">#CC9900</color>
+
+    <!-- 5. Status & Badge Colors -->
+    <color name="status_success">#15803D</color>
+    <color name="status_success_bg">#DCFCE7</color>
+    <color name="status_warning">#B45309</color>
+    <color name="status_warning_bg">#FFF7D1</color>
+    <color name="status_error">#DC2626</color>
+    <color name="status_error_bg">#FEE2E2</color>
+    <color name="status_info">#7A5500</color>
+    <color name="status_info_bg">#FFF8E0</color>
+    <color name="control_disabled">#C8B98A</color>
+</resources>

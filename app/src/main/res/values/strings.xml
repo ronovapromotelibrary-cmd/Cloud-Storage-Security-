@@ -1,0 +1,52 @@
+<resources>
+    <string name="app_name">Cloud Storage Security</string>
+    <string name="admin_panel_url">https://ronova.cyou/admin</string>
+    <string name="default_api_base_url">https://ronova.cyou/api/v1/security/</string>
+
+    <!-- Required Security Error Messages -->
+    <string name="error_invalid_activation_key">Invalid Activation Key</string>
+    <string name="error_device_registration_failed">Device Registration Failed</string>
+    <string name="error_device_pending_approval">Device Pending Approval</string>
+    <string name="error_device_revoked">Device Revoked</string>
+    <string name="error_backend_connection_failed">Backend Connection Failed</string>
+    <string name="error_security_key_expired">Security Key Expired</string>
+    <string name="error_security_key_already_used">Security Key Already Used</string>
+    <string name="error_biometric_auth_failed">Biometric Authentication Failed</string>
+    <string name="error_session_expired">Session Expired</string>
+
+    <!-- General Actions & Labels -->
+    <string name="action_register_device">Register Device</string>
+    <string name="action_open_admin_panel">Open Admin Panel</string>
+    <string name="action_continue">Continue</string>
+    <string name="action_retry">Retry Connection</string>
+    <string name="action_copy_key">Copy Key</string>
+    <string name="action_copied">Copied securely</string>
+    <string name="action_renew_key">Renew Key</string>
+    <string name="action_authenticate">Verify Biometric</string>
+    <string name="action_unregister">Unregister Device</string>
+    <string name="action_check_status">Check Status</string>
+    <string name="action_reset_device">Reset &amp; Re-Register</string>
+    <string name="action_enable_biometric">Enable Biometric</string>
+    <string name="action_skip_for_now">Configure Later</string>
+    <string name="action_save">Save</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_back">Back</string>
+    <string name="action_renew_device">Renew Device Binding</string>
+
+    <!-- Navigation Labels -->
+    <string name="nav_dashboard">Vault</string>
+    <string name="nav_device_info">Device</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Accessibility Content Descriptions -->
+    <string name="cd_app_emblem">Cloud Storage Security emblem</string>
+    <string name="cd_copy_key">Copy security API key to clipboard</string>
+    <string name="cd_toggle_key_visibility">Toggle security key visibility</string>
+    <string name="cd_refresh_key">Manually refresh security key</string>
+    <string name="cd_biometric_verify">Authenticate with fingerprint or biometric</string>
+    <string name="cd_settings">Open application settings</string>
+    <string name="cd_device_info">View device information</string>
+    <string name="cd_navigate_back">Navigate back</string>
+    <string name="cd_toggle_theme">Switch light or dark theme</string>
+    <string name="cd_status_indicator">Connection status indicator</string>
+</resources>
