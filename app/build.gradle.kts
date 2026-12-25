@@ -1,4 +1,9 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Base64
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.TaskAction
 
 plugins {
   alias(libs.plugins.android.application)
@@ -143,4 +148,33 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.tooling)
   // "ksp"(libs.androidx.room.compiler)
   "ksp"(libs.moshi.kotlin.codegen)
+}
+
+abstract class RestoreDebugKeystoreTask : DefaultTask() {
+  @get:Internal
+  abstract val keystoreFile: RegularFileProperty
+
+  @get:Internal
+  abstract val base64File: RegularFileProperty
+
+  @TaskAction
+  fun restore() {
+    val ks = keystoreFile.get().asFile
+    val b64 = base64File.get().asFile
+    if (!ks.exists() && b64.exists()) {
+      ks.writeBytes(Base64.getMimeDecoder().decode(b64.readText()))
+      logger.lifecycle("Restored debug.keystore from debug.keystore.base64")
+    }
+  }
+}
+
+val restoreDebugKeystore = tasks.register<RestoreDebugKeystoreTask>("restoreDebugKeystore") {
+  description = "Restores debug.keystore from debug.keystore.base64 when missing (e.g., on CI runners)."
+  keystoreFile.set(rootProject.layout.projectDirectory.file("debug.keystore"))
+  base64File.set(rootProject.layout.projectDirectory.file("debug.keystore.base64"))
+  doNotTrackState("Restores debug.keystore only when missing on disk.")
+}
+
+tasks.matching { it.name == "validateSigningDebug" }.configureEach {
+  dependsOn(restoreDebugKeystore)
 }
