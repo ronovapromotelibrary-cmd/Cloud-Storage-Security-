@@ -11,6 +11,7 @@ import com.example.data.model.DeviceRegisterRequest
 import com.example.data.model.DeviceRegisterResponse
 import com.example.data.model.DeviceRenewRequest
 import com.example.data.model.DeviceRevocationResponse
+import com.example.data.model.DeviceStatusRequest
 import com.example.data.model.DeviceStatusResponse
 import com.example.data.model.DeviceUnregisterRequest
 import com.example.data.model.GenericStatusResponse
@@ -22,60 +23,86 @@ import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.POST
 import retrofit2.http.Path
+import retrofit2.http.Query
 
 interface SecurityApiService {
 
-  @POST("devices/register")
+  @POST(SecurityEndpoints.DEVICES_REGISTER)
   suspend fun registerDevice(
     @Body request: DeviceRegisterRequest,
   ): Response<DeviceRegisterResponse>
 
-  @POST("devices/activate")
+  @POST(SecurityEndpoints.DEVICES_ACTIVATE)
   suspend fun activateDevice(
     @Body request: DeviceActivateRequest,
   ): Response<DeviceActivateResponse>
 
-  @GET("devices/{deviceId}/status")
+  @GET(SecurityEndpoints.DEVICES_STATUS_BY_PATH)
   suspend fun checkDeviceStatus(
     @Path("deviceId") deviceId: String,
   ): Response<DeviceStatusResponse>
 
-  @POST("keys/issue")
+  @GET(SecurityEndpoints.DEVICES_STATUS_QUERY)
+  suspend fun checkDeviceStatusByQuery(
+    @Query("device_id") deviceId: String,
+  ): Response<DeviceStatusResponse>
+
+  @GET(SecurityEndpoints.DEVICES_RESOURCE_BY_PATH)
+  suspend fun checkDeviceStatusByResource(
+    @Path("deviceId") deviceId: String,
+  ): Response<DeviceStatusResponse>
+
+  @POST(SecurityEndpoints.DEVICES_STATUS_QUERY)
+  suspend fun checkDeviceStatusPost(
+    @Body request: DeviceStatusRequest,
+  ): Response<DeviceStatusResponse>
+
+  @POST(SecurityEndpoints.KEYS_ISSUE)
   suspend fun issueSecurityKey(
     @Body request: SecurityKeyIssueRequest,
   ): Response<SecurityKeyResponse>
 
-  @POST("keys/renew")
+  @POST(SecurityEndpoints.KEYS_RENEW)
   suspend fun renewSecurityKey(
     @Body request: SecurityKeyRenewRequest,
   ): Response<SecurityKeyResponse>
 
-  @POST("devices/authenticate")
+  @POST(SecurityEndpoints.DEVICES_AUTHENTICATE)
   suspend fun authenticateDevice(
     @Body request: DeviceAuthenticateRequest,
   ): Response<DeviceAuthenticateResponse>
 
-  @GET("devices/{deviceId}/revocation")
+  @GET(SecurityEndpoints.DEVICES_REVOCATION_BY_PATH)
   suspend fun checkDeviceRevocation(
     @Path("deviceId") deviceId: String,
   ): Response<DeviceRevocationResponse>
 
-  @POST("devices/renew")
+  @GET(SecurityEndpoints.DEVICES_REVOCATION_QUERY)
+  suspend fun checkDeviceRevocationByQuery(
+    @Query("device_id") deviceId: String,
+  ): Response<DeviceRevocationResponse>
+
+  @POST(SecurityEndpoints.DEVICES_REVOCATION_QUERY)
+  suspend fun checkDeviceRevocationPost(
+    @Body request: DeviceStatusRequest,
+  ): Response<DeviceRevocationResponse>
+
+  @POST(SecurityEndpoints.DEVICES_RENEW)
   suspend fun renewDevice(
     @Body request: DeviceRenewRequest,
   ): Response<DeviceActivateResponse>
 
-  @POST("devices/unregister")
+  @POST(SecurityEndpoints.DEVICES_UNREGISTER)
   suspend fun unregisterDevice(
     @Body request: DeviceUnregisterRequest,
   ): Response<GenericStatusResponse>
 
-  @GET("browser-auth/pending/{deviceId}")
+  @GET(SecurityEndpoints.BROWSER_AUTH_PENDING_BY_PATH)
   suspend fun fetchPendingBrowserChallenge(
     @Path("deviceId") deviceId: String,
   ): Response<PendingBrowserChallengeResponse>
 
-  @POST("browser-auth/verify")
+  @POST(SecurityEndpoints.BROWSER_AUTH_VERIFY)
   suspend fun verifyBrowserAuth(
     @Body request: BrowserAuthVerifyRequest,
   ): Response<BrowserAuthVerifyResponse>

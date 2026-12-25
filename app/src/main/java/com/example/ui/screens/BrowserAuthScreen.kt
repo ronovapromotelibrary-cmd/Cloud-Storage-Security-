@@ -48,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.model.AppSettings
 import com.example.data.model.SecurityUiState
 import com.example.data.security.CryptoUtils
 import com.example.ui.components.KeyValueRow
@@ -249,7 +250,7 @@ fun BrowserAuthScreen(
           )
           Spacer(modifier = Modifier.height(6.dp))
           Text(
-            text = "Open an authentication link from https://ronova.cyou/admin, scan the browser QR challenge, or check for a pending sign-in request.",
+            text = "Open an authentication link from ${AppSettings.ADMIN_PANEL_URL}, scan the browser QR challenge, or check for a pending sign-in request.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -308,7 +309,7 @@ fun BrowserAuthScreen(
             onValueChange = { pastedPayload = it },
             placeholder = {
               Text(
-                text = "https://ronova.cyou/admin/auth?...",
+                text = "${AppSettings.ADMIN_PANEL_URL}/auth?...",
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
               )
             },

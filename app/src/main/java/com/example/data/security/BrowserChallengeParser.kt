@@ -4,6 +4,7 @@ import com.example.data.model.AppSettings
 import com.example.data.model.BrowserAuthChallenge
 import com.example.data.model.ChallengeSource
 import com.example.data.network.ApiClientFactory
+import com.example.data.network.SecurityEndpoints
 import com.squareup.moshi.Types
 import java.net.URI
 import java.net.URLDecoder
@@ -92,7 +93,7 @@ object BrowserChallengeParser {
       ?: (map["cid"] as? String)?.ifBlank { null }
       ?: return null
     val nonce = (map["nonce"] as? String)?.ifBlank { null } ?: return null
-    val rawOrigin = (map["origin"] as? String)?.ifBlank { null } ?: "https://ronova.cyou"
+    val rawOrigin = (map["origin"] as? String)?.ifBlank { null } ?: SecurityEndpoints.ADMIN_ORIGIN
     val browserLabel = (map["browser_label"] as? String)?.ifBlank { null }
       ?: (map["browser"] as? String)?.ifBlank { null }
       ?: "Admin Web Browser"
@@ -146,7 +147,7 @@ object BrowserChallengeParser {
   }
 
   private fun buildAllowedHosts(configuredApiBaseUrl: String): Set<String> {
-    val hosts = mutableSetOf("ronova.cyou")
+    val hosts = mutableSetOf(SecurityEndpoints.DEFAULT_HOST)
     runCatching {
       URI(configuredApiBaseUrl).host?.lowercase(Locale.US)?.let {
         if (it.isNotBlank()) hosts.add(it)

@@ -147,31 +147,43 @@ class SecurityViewModel(
             } else {
               NavigationEvent.ToDashboard
             }
-            DeviceStatus.PENDING_APPROVAL -> NavigationEvent.ToActivation
+            DeviceStatus.PENDING_APPROVAL,
+            DeviceStatus.APPROVED,
+            DeviceStatus.ACTIVATION_REQUIRED,
+            DeviceStatus.REJECTED,
+            DeviceStatus.EXPIRED,
+            -> NavigationEvent.ToActivation
             DeviceStatus.REVOKED -> NavigationEvent.ToDeviceRevoked
-            DeviceStatus.EXPIRED -> NavigationEvent.ToActivation
             DeviceStatus.UNREGISTERED -> NavigationEvent.ToWelcome
           }
         }
         is SecurityResult.Failure -> {
+          val isOfflineError = result.error == SecurityError.BACKEND_CONNECTION_FAILED ||
+            result.error == SecurityError.INVALID_ENDPOINT_URL
           _uiState.update {
             it.copy(
               isInitialized = true,
-              connectionState = if (result.error == SecurityError.DEVICE_REVOKED) {
-                ConnectionState.ONLINE
-              } else {
-                ConnectionState.OFFLINE
-              },
+              connectionState = if (isOfflineError) ConnectionState.OFFLINE else ConnectionState.ONLINE,
               lastError = result.error,
               lastErrorDetail = result.detail,
             )
           }
           _navEvent.value = when (result.error) {
             SecurityError.DEVICE_REVOKED -> NavigationEvent.ToDeviceRevoked
-            SecurityError.DEVICE_PENDING_APPROVAL -> NavigationEvent.ToActivation
+            SecurityError.DEVICE_PENDING_APPROVAL,
+            SecurityError.DEVICE_REJECTED,
+            -> NavigationEvent.ToActivation
             SecurityError.BACKEND_CONNECTION_FAILED,
             SecurityError.INVALID_ENDPOINT_URL,
-            -> NavigationEvent.ToConnectionError
+            SecurityError.ENDPOINT_NOT_FOUND,
+            SecurityError.SERVER_ERROR,
+            SecurityError.RATE_LIMITED,
+            -> if (storedIdentity.status == DeviceStatus.ACTIVE) {
+              NavigationEvent.ToConnectionError
+            } else {
+              // Keep Step 2 Activation checklist visible so user can inspect status & retry.
+              NavigationEvent.ToActivation
+            }
             else -> if (storedIdentity.status == DeviceStatus.ACTIVE) {
               NavigationEvent.ToDashboard
             } else {
@@ -205,15 +217,20 @@ class SecurityViewModel(
               deviceIdentity = identity,
               connectionState = ConnectionState.ONLINE,
               lastLatencyMs = result.latencyMs,
-              statusMessage = if (identity.status == DeviceStatus.ACTIVE) {
-                "Device registered and approved."
-              } else {
-                "Device registered. Awaiting Admin Panel approval."
+              statusMessage = when (identity.status) {
+                DeviceStatus.ACTIVE -> "Device registered and activated."
+                DeviceStatus.APPROVED, DeviceStatus.ACTIVATION_REQUIRED ->
+                  "Device registered and approved. Complete activation handshake to continue."
+                else -> "Device registered. Awaiting Admin Panel approval."
               },
             )
           }
           _navEvent.value = when (identity.status) {
-            DeviceStatus.ACTIVE -> NavigationEvent.ToBiometricSetup
+            DeviceStatus.ACTIVE -> if (identity.activationHandshakeCompleted) {
+              NavigationEvent.ToBiometricSetup
+            } else {
+              NavigationEvent.ToActivation
+            }
             DeviceStatus.REVOKED -> NavigationEvent.ToDeviceRevoked
             else -> NavigationEvent.ToActivation
           }
@@ -257,15 +274,20 @@ class SecurityViewModel(
               deviceIdentity = identity,
               connectionState = ConnectionState.ONLINE,
               lastLatencyMs = result.latencyMs,
-              statusMessage = if (identity.status == DeviceStatus.ACTIVE) {
-                "Existing device registration verified."
-              } else {
-                "Existing registration found. Awaiting Admin Panel approval."
+              statusMessage = when (identity.status) {
+                DeviceStatus.ACTIVE -> "Existing activated device verified."
+                DeviceStatus.APPROVED, DeviceStatus.ACTIVATION_REQUIRED ->
+                  "Existing registration approved. Complete activation handshake."
+                else -> "Existing registration found. Awaiting Admin Panel approval."
               },
             )
           }
           _navEvent.value = when (identity.status) {
-            DeviceStatus.ACTIVE -> NavigationEvent.ToBiometricSetup
+            DeviceStatus.ACTIVE -> if (identity.activationHandshakeCompleted) {
+              NavigationEvent.ToBiometricSetup
+            } else {
+              NavigationEvent.ToActivation
+            }
             DeviceStatus.REVOKED -> NavigationEvent.ToDeviceRevoked
             else -> NavigationEvent.ToActivation
           }
@@ -290,7 +312,8 @@ class SecurityViewModel(
     }
   }
 
-  fun checkApprovalAndActivate() {
+  fun checkApprovalStatus() {
+    if (_uiState.value.isLoading) return
     viewModelScope.launch {
       _uiState.update {
         it.copy(
@@ -304,38 +327,33 @@ class SecurityViewModel(
       when (val statusResult = repository.checkDeviceStatus()) {
         is SecurityResult.Success -> {
           val identity = statusResult.data
-          _uiState.update {
-            it.copy(
-              deviceIdentity = identity,
-              connectionState = ConnectionState.ONLINE,
-              lastLatencyMs = statusResult.latencyMs,
-            )
-          }
           when (identity.status) {
+            DeviceStatus.APPROVED, DeviceStatus.ACTIVATION_REQUIRED -> {
+              _uiState.update {
+                it.copy(
+                  isLoading = false,
+                  loadingMessage = null,
+                  deviceIdentity = identity,
+                  connectionState = ConnectionState.ONLINE,
+                  lastLatencyMs = statusResult.latencyMs,
+                  statusMessage = "Admin Panel approved this device. Tap Activate Device to complete handshake.",
+                )
+              }
+            }
             DeviceStatus.ACTIVE -> {
-              when (val actResult = repository.activateDevice()) {
-                is SecurityResult.Success -> {
-                  _uiState.update {
-                    it.copy(
-                      isLoading = false,
-                      loadingMessage = null,
-                      deviceIdentity = actResult.data,
-                      lastLatencyMs = actResult.latencyMs,
-                      statusMessage = "Device activated successfully.",
-                    )
-                  }
-                  _navEvent.value = NavigationEvent.ToBiometricSetup
-                }
-                is SecurityResult.Failure -> {
-                  _uiState.update {
-                    it.copy(
-                      isLoading = false,
-                      loadingMessage = null,
-                      lastError = actResult.error,
-                      lastErrorDetail = actResult.detail,
-                    )
-                  }
-                }
+              _uiState.update {
+                it.copy(
+                  isLoading = false,
+                  loadingMessage = null,
+                  deviceIdentity = identity,
+                  connectionState = ConnectionState.ONLINE,
+                  lastLatencyMs = statusResult.latencyMs,
+                  statusMessage = if (identity.activationHandshakeCompleted) {
+                    "Device activated and verified with backend."
+                  } else {
+                    "Admin approval confirmed. Complete Device Activation Handshake to finish."
+                  },
+                )
               }
             }
             DeviceStatus.PENDING_APPROVAL -> {
@@ -343,13 +361,37 @@ class SecurityViewModel(
                 it.copy(
                   isLoading = false,
                   loadingMessage = null,
+                  deviceIdentity = identity,
+                  connectionState = ConnectionState.ONLINE,
+                  lastLatencyMs = statusResult.latencyMs,
                   lastError = SecurityError.DEVICE_PENDING_APPROVAL,
-                  lastErrorDetail = "Approve this Device ID in https://ronova.cyou/admin to continue.",
+                  lastErrorDetail = "Approve this Device ID in ${AppSettings.ADMIN_PANEL_URL} to continue.",
+                )
+              }
+            }
+            DeviceStatus.REJECTED -> {
+              _uiState.update {
+                it.copy(
+                  isLoading = false,
+                  loadingMessage = null,
+                  deviceIdentity = identity,
+                  connectionState = ConnectionState.ONLINE,
+                  lastLatencyMs = statusResult.latencyMs,
+                  lastError = SecurityError.DEVICE_REJECTED,
+                  lastErrorDetail = "Admin Panel rejected this device. Contact your administrator.",
                 )
               }
             }
             DeviceStatus.REVOKED -> {
-              _uiState.update { it.copy(isLoading = false, loadingMessage = null) }
+              _uiState.update {
+                it.copy(
+                  isLoading = false,
+                  loadingMessage = null,
+                  deviceIdentity = identity,
+                  connectionState = ConnectionState.ONLINE,
+                  lastLatencyMs = statusResult.latencyMs,
+                )
+              }
               _navEvent.value = NavigationEvent.ToDeviceRevoked
             }
             else -> {
@@ -357,6 +399,9 @@ class SecurityViewModel(
                 it.copy(
                   isLoading = false,
                   loadingMessage = null,
+                  deviceIdentity = identity,
+                  connectionState = ConnectionState.ONLINE,
+                  lastLatencyMs = statusResult.latencyMs,
                   lastError = SecurityError.SESSION_EXPIRED,
                   lastErrorDetail = "Device registration requires renewal or re-registration.",
                 )
@@ -371,6 +416,7 @@ class SecurityViewModel(
             it.copy(
               isLoading = false,
               loadingMessage = null,
+              deviceIdentity = repository.loadStoredIdentity() ?: it.deviceIdentity,
               connectionState = if (offline) ConnectionState.OFFLINE else ConnectionState.ONLINE,
               lastError = statusResult.error,
               lastErrorDetail = statusResult.detail,
@@ -382,6 +428,67 @@ class SecurityViewModel(
         }
       }
     }
+  }
+
+  fun activateDevice() {
+    if (_uiState.value.isLoading) return
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+          isLoading = true,
+          loadingMessage = "Performing cryptographic activation handshake...",
+          lastError = null,
+          lastErrorDetail = null,
+          connectionState = ConnectionState.SYNCING,
+        )
+      }
+      when (val actResult = repository.activateDevice()) {
+        is SecurityResult.Success -> {
+          val identity = actResult.data
+          _uiState.update {
+            it.copy(
+              isLoading = false,
+              loadingMessage = null,
+              deviceIdentity = identity,
+              connectionState = ConnectionState.ONLINE,
+              lastLatencyMs = actResult.latencyMs,
+              statusMessage = "Device Activated — cryptographic handshake verified.",
+            )
+          }
+          if (identity.status == DeviceStatus.ACTIVE && identity.activationHandshakeCompleted) {
+            _navEvent.value = NavigationEvent.ToBiometricSetup
+          }
+        }
+        is SecurityResult.Failure -> {
+          val offline = actResult.error == SecurityError.BACKEND_CONNECTION_FAILED ||
+            actResult.error == SecurityError.INVALID_ENDPOINT_URL
+          _uiState.update {
+            it.copy(
+              isLoading = false,
+              loadingMessage = null,
+              deviceIdentity = repository.loadStoredIdentity() ?: it.deviceIdentity,
+              connectionState = if (offline) ConnectionState.OFFLINE else ConnectionState.ONLINE,
+              lastError = actResult.error,
+              lastErrorDetail = actResult.detail,
+            )
+          }
+          if (actResult.error == SecurityError.DEVICE_REVOKED) {
+            _navEvent.value = NavigationEvent.ToDeviceRevoked
+          }
+        }
+      }
+    }
+  }
+
+  fun continueAfterActivation() {
+    val identity = _uiState.value.deviceIdentity ?: return
+    if (identity.status == DeviceStatus.ACTIVE && identity.activationHandshakeCompleted) {
+      _navEvent.value = NavigationEvent.ToBiometricSetup
+    }
+  }
+
+  fun checkApprovalAndActivate() {
+    checkApprovalStatus()
   }
 
   fun completeBiometricSetup(enableBiometric: Boolean, verified: Boolean) {

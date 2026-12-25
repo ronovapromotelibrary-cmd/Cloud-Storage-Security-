@@ -22,14 +22,44 @@ object ApiErrorMapper {
   private val htmlTagRegex = Regex("<[^>]+>")
   private val whitespaceRegex = Regex("\\s+")
 
+  /**
+   * Distinguishes a missing backend route (safe to try alternate read-only route shapes)
+   * from a missing device record ("device not found", where route fallback should NOT run).
+   */
+  fun <T> isRouteNotFoundResponse(response: Response<T>): Boolean {
+    if (response.code() != 404) return false
+    val peekText = runCatching {
+      val peeked = response.errorBody()?.source()?.peek() ?: return@runCatching ""
+      peeked.request(2048L)
+      val bytesToRead = minOf(peeked.buffer.size, 2048L)
+      if (bytesToRead <= 0L) "" else peeked.readUtf8(bytesToRead)
+    }.getOrNull().orEmpty().lowercase()
+    val isMissingDeviceRecord =
+      peekText.contains("device_not_found") ||
+        peekText.contains("device not found") ||
+        peekText.contains("unknown device") ||
+        peekText.contains("not registered") ||
+        peekText.contains("no device")
+    return !isMissingDeviceRecord
+  }
+
   fun <T> mapHttpFailure(
     response: Response<T>,
     fallback: SecurityError = SecurityError.BACKEND_CONNECTION_FAILED,
   ): SecurityResult.Failure {
     val statusCode = response.code()
     val isRegistration = fallback == SecurityError.DEVICE_REGISTRATION_FAILED
+    val isActivation = fallback == SecurityError.DEVICE_ACTIVATION_FAILED ||
+      fallback == SecurityError.DEVICE_PENDING_APPROVAL
+    val isStatusCheck = fallback == SecurityError.ENDPOINT_NOT_FOUND
     val rawErrorBody = runCatching { response.errorBody()?.string() }.getOrNull()
     val parsed = rawErrorBody?.let { runCatching { errorAdapter.fromJson(it) }.getOrNull() }
+    val retryAfterHeader = response.headers()["Retry-After"]?.trim()?.takeIf { it.isNotEmpty() }
+    val requestInfo = runCatching {
+      val req = response.raw().request
+      "${req.method} ${req.url.encodedPath}"
+    }.getOrNull()
+
     val combinedText = buildString {
       if (parsed != null) {
         append(parsed.code.orEmpty()).append(' ')
@@ -45,6 +75,7 @@ object ApiErrorMapper {
         combinedText.contains("invite") ||
         combinedText.contains("enrollment")
     val mentionsExpired = combinedText.contains("expired") || combinedText.contains("expiry")
+    val mentionsRejected = combinedText.contains("rejected") || combinedText.contains("denied")
     val mentionsInvalid =
       combinedText.contains("invalid") ||
         combinedText.contains("incorrect") ||
@@ -62,8 +93,24 @@ object ApiErrorMapper {
         combinedText.contains("bearer")
 
     val mapped = when {
+      statusCode == 429 -> SecurityError.RATE_LIMITED
+      statusCode in 500..599 -> SecurityError.SERVER_ERROR
+
       combinedText.contains("revoked") -> SecurityError.DEVICE_REVOKED
+      mentionsRejected && !isRegistration -> SecurityError.DEVICE_REJECTED
       combinedText.contains("pending") -> SecurityError.DEVICE_PENDING_APPROVAL
+
+      // HTTP 404: endpoint configuration error unless server specifically reports missing device
+      statusCode == 404 -> {
+        val missingDeviceRecord = combinedText.contains("device_not_found") ||
+          combinedText.contains("device not found") ||
+          combinedText.contains("not registered")
+        if (missingDeviceRecord && !isRegistration) {
+          SecurityError.DEVICE_REGISTRATION_FAILED
+        } else {
+          SecurityError.ENDPOINT_NOT_FOUND
+        }
+      }
 
       // Activation key checks (especially important during Step 1 registration)
       (combinedText.contains("expired_activation") ||
@@ -96,9 +143,9 @@ object ApiErrorMapper {
         SecurityError.INVALID_BROWSER_CHALLENGE
 
       // One-time security key errors
-      !isRegistration && (combinedText.contains("already_used") || combinedText.contains("reused")) ->
+      !isRegistration && !isActivation && !isStatusCheck && (combinedText.contains("already_used") || combinedText.contains("reused")) ->
         SecurityError.SECURITY_KEY_ALREADY_USED
-      !isRegistration && (combinedText.contains("key_expired") || combinedText.contains("expired key")) ->
+      !isRegistration && !isActivation && !isStatusCheck && (combinedText.contains("key_expired") || combinedText.contains("expired key")) ->
         SecurityError.SECURITY_KEY_EXPIRED
 
       // Session & auth errors
@@ -123,16 +170,27 @@ object ApiErrorMapper {
 
       // HTTP 403 / 409 / 410 / 423 contextual handling
       statusCode == 403 && isRegistration -> SecurityError.INVALID_ACTIVATION_KEY
+      statusCode == 403 && isActivation -> SecurityError.DEVICE_REJECTED
       statusCode == 403 -> SecurityError.DEVICE_REVOKED
+      statusCode == 409 && (isActivation || isStatusCheck) -> SecurityError.REGISTRATION_CONFLICT
       statusCode == 409 -> SecurityError.SECURITY_KEY_ALREADY_USED
       statusCode == 410 && isRegistration -> SecurityError.EXPIRED_ACTIVATION_KEY
       statusCode == 410 -> SecurityError.SECURITY_KEY_EXPIRED
       statusCode == 423 -> SecurityError.DEVICE_PENDING_APPROVAL
       statusCode in 400..499 && isRegistration -> SecurityError.DEVICE_REGISTRATION_FAILED
+      statusCode in 400..499 && isStatusCheck -> SecurityError.BACKEND_CONNECTION_FAILED
       else -> fallback
     }
 
-    val safeDetail = buildSafeDetail(parsed, rawErrorBody, statusCode, mapped, isRegistration)
+    val safeDetail = buildSafeDetail(
+      parsed = parsed,
+      rawErrorBody = rawErrorBody,
+      statusCode = statusCode,
+      mapped = mapped,
+      isRegistration = isRegistration,
+      requestInfo = requestInfo,
+      retryAfterHeader = retryAfterHeader,
+    )
     return SecurityResult.Failure(mapped, safeDetail)
   }
 
@@ -142,11 +200,23 @@ object ApiErrorMapper {
     statusCode: Int,
     mapped: SecurityError,
     isRegistration: Boolean,
+    requestInfo: String?,
+    retryAfterHeader: String?,
   ): String {
     val jsonMessage = parsed?.message
       ?.trim()
-      ?.takeIf { it.isNotBlank() && it.length <= 160 }
-    if (jsonMessage != null) return jsonMessage
+      ?.takeIf { it.isNotBlank() && it.length <= 180 }
+    if (jsonMessage != null) {
+      return when (mapped) {
+        SecurityError.ENDPOINT_NOT_FOUND ->
+          if (jsonMessage.contains("HTTP", ignoreCase = true)) jsonMessage
+          else "$jsonMessage (HTTP $statusCode). Verify the backend API route."
+        SecurityError.RATE_LIMITED ->
+          if (retryAfterHeader != null) "$jsonMessage Retry after ${retryAfterHeader}s."
+          else jsonMessage
+        else -> jsonMessage
+      }
+    }
 
     val jsonError = parsed?.error
       ?.trim()
@@ -163,8 +233,27 @@ object ApiErrorMapper {
     }
 
     return when {
+      mapped == SecurityError.ENDPOINT_NOT_FOUND -> {
+        val routeLabel = requestInfo?.let { ": $it" }.orEmpty()
+        "API endpoint configuration error (HTTP 404)$routeLabel. Your device registration and Keystore identity are preserved."
+      }
+      mapped == SecurityError.RATE_LIMITED -> {
+        if (retryAfterHeader != null) {
+          "Rate limit reached (HTTP 429). Retry after ${retryAfterHeader}s."
+        } else {
+          "Rate limit reached (HTTP 429). Please wait a moment and retry."
+        }
+      }
+      mapped == SecurityError.SERVER_ERROR ->
+        "Backend server error (HTTP $statusCode). Your device registration is preserved — please retry shortly."
+      mapped == SecurityError.REGISTRATION_CONFLICT ->
+        "Registration conflict (HTTP $statusCode). Sync status from the Admin Panel and retry."
+      mapped == SecurityError.DEVICE_REJECTED ->
+        "Device approval was denied in the Admin Panel (HTTP $statusCode)."
       statusCode == 401 && isRegistration && mapped == SecurityError.UNAUTHORIZED_REQUEST ->
-        "Server rejected registration (HTTP 401). Confirm the Activation Key is valid and /devices/register accepts activation-key auth without a prior session."
+        "Authentication required (HTTP 401). Confirm the Activation Key is valid and /devices/register accepts activation-key auth without a prior session."
+      mapped == SecurityError.UNAUTHORIZED_REQUEST ->
+        "Authentication required (HTTP $statusCode). Verify device credentials or re-authenticate."
       mapped == SecurityError.EXPIRED_ACTIVATION_KEY ->
         "This activation key has expired (HTTP $statusCode). Generate a fresh key in the Admin Panel."
       mapped == SecurityError.ACTIVATION_KEY_ALREADY_USED ->
@@ -182,7 +271,7 @@ object ApiErrorMapper {
     fallback: SecurityError = SecurityError.BACKEND_CONNECTION_FAILED,
   ): SecurityResult.Failure {
     val detail = when (throwable) {
-      is UnknownHostException -> "Unable to resolve security host (ronova.cyou). Check internet/DNS."
+      is UnknownHostException -> "Unable to resolve security host (${SecurityEndpoints.DEFAULT_HOST}). Check internet/DNS."
       is SocketTimeoutException -> "Connection timed out waiting for security server. Please retry."
       is ConnectException -> "Could not connect to security server. Verify HTTPS endpoint and retry."
       is SSLException -> "TLS certificate verification failed."

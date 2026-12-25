@@ -15,6 +15,7 @@ import com.example.data.model.DeviceRegisterResponse
 import com.example.data.model.DeviceRenewRequest
 import com.example.data.model.DeviceRevocationResponse
 import com.example.data.model.DeviceStatus
+import com.example.data.model.DeviceStatusRequest
 import com.example.data.model.DeviceStatusResponse
 import com.example.data.model.DeviceUnregisterRequest
 import com.example.data.model.GenericStatusResponse
@@ -151,11 +152,82 @@ class SecuritySystemUnitTest {
       )
     }
 
+    var statusRoute404Mode = false
+    var statusQuery404Mode = false
+    var statusResource404Mode = false
+    var statusPost404Mode = false
+    var status404Body = """{"message":"Security endpoint not found"}"""
+    var statusCalls = mutableListOf<String>()
+
     override suspend fun checkDeviceStatus(deviceId: String): Response<DeviceStatusResponse> {
+      statusCalls.add("GET_PATH")
       if (failNetwork) throw IOException("offline")
+      if (statusRoute404Mode) {
+        return Response.error(
+          404,
+          status404Body.toResponseBody("application/json".toMediaType()),
+        )
+      }
       return Response.success(
         DeviceStatusResponse(
           deviceId = deviceId,
+          status = if (revoked) "REVOKED" else deviceStatus,
+          lastVerifiedAtEpochMs = nowMs,
+          serverTimeEpochMs = nowMs,
+        ),
+      )
+    }
+
+    override suspend fun checkDeviceStatusByQuery(deviceId: String): Response<DeviceStatusResponse> {
+      statusCalls.add("GET_QUERY")
+      if (failNetwork) throw IOException("offline")
+      if (statusQuery404Mode) {
+        return Response.error(
+          404,
+          status404Body.toResponseBody("application/json".toMediaType()),
+        )
+      }
+      return Response.success(
+        DeviceStatusResponse(
+          deviceId = deviceId,
+          status = if (revoked) "REVOKED" else deviceStatus,
+          lastVerifiedAtEpochMs = nowMs,
+          serverTimeEpochMs = nowMs,
+        ),
+      )
+    }
+
+    override suspend fun checkDeviceStatusByResource(deviceId: String): Response<DeviceStatusResponse> {
+      statusCalls.add("GET_RESOURCE")
+      if (failNetwork) throw IOException("offline")
+      if (statusResource404Mode) {
+        return Response.error(
+          404,
+          status404Body.toResponseBody("application/json".toMediaType()),
+        )
+      }
+      return Response.success(
+        DeviceStatusResponse(
+          deviceId = deviceId,
+          status = if (revoked) "REVOKED" else deviceStatus,
+          lastVerifiedAtEpochMs = nowMs,
+          serverTimeEpochMs = nowMs,
+        ),
+      )
+    }
+
+    override suspend fun checkDeviceStatusPost(request: DeviceStatusRequest): Response<DeviceStatusResponse> {
+      statusCalls.add("POST_STATUS")
+      if (failNetwork) throw IOException("offline")
+      if (statusPost404Mode) {
+        return Response.error(
+          404,
+          status404Body.toResponseBody("application/json".toMediaType()),
+        )
+      }
+      return Response.success(
+        DeviceStatusResponse(
+          deviceId = request.deviceId,
           status = if (revoked) "REVOKED" else deviceStatus,
           lastVerifiedAtEpochMs = nowMs,
           serverTimeEpochMs = nowMs,
@@ -214,6 +286,12 @@ class SecuritySystemUnitTest {
         ),
       )
     }
+
+    override suspend fun checkDeviceRevocationByQuery(deviceId: String): Response<DeviceRevocationResponse> =
+      checkDeviceRevocation(deviceId)
+
+    override suspend fun checkDeviceRevocationPost(request: DeviceStatusRequest): Response<DeviceRevocationResponse> =
+      checkDeviceRevocation(request.deviceId)
 
     override suspend fun renewDevice(request: DeviceRenewRequest): Response<DeviceActivateResponse> {
       if (failNetwork) throw IOException("offline")
@@ -303,10 +381,24 @@ class SecuritySystemUnitTest {
     assertTrue(regResult is SecurityResult.Success)
     assertEquals(DeviceStatus.PENDING_APPROVAL, (regResult as SecurityResult.Success).data.status)
 
-    api.deviceStatus = "ACTIVE"
+    // Pending device cannot bypass approval to activate
+    val blockedPending = repo.activateDevice()
+    assertTrue(blockedPending is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_PENDING_APPROVAL, (blockedPending as SecurityResult.Failure).error)
+
+    // Admin approves device -> status check sets APPROVED (not yet ACTIVE)
+    api.deviceStatus = "APPROVED"
+    val approvedCheck = repo.checkDeviceStatus()
+    assertTrue(approvedCheck is SecurityResult.Success)
+    assertEquals(DeviceStatus.APPROVED, (approvedCheck as SecurityResult.Success).data.status)
+    assertFalse((approvedCheck).data.activationHandshakeCompleted)
+
+    // Signed activation handshake completes only when backend returns ACTIVATED/ACTIVE
+    api.deviceStatus = "ACTIVATED"
     val actResult = repo.activateDevice()
     assertTrue(actResult is SecurityResult.Success)
     assertEquals(DeviceStatus.ACTIVE, (actResult as SecurityResult.Success).data.status)
+    assertTrue(actResult.data.activationHandshakeCompleted)
   }
 
   @Test
@@ -698,6 +790,169 @@ class SecuritySystemUnitTest {
     assertTrue(recovered is SecurityResult.Success)
     assertEquals(DeviceStatus.PENDING_APPROVAL, (recovered as SecurityResult.Success).data.status)
     assertEquals(DeviceStatus.PENDING_APPROVAL, storage.loadDeviceIdentity()?.status)
+  }
+
+  @Test
+  fun checkDeviceStatusFallsBackToQueryAndPostOnRouter404ButNotOnDeviceNotFound() = runTest {
+    val api = FakeBackendApi().apply {
+      statusRoute404Mode = true
+      deviceStatus = "APPROVED"
+    }
+    val (repo, storage) = createRepo(api)
+    repo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+
+    // Falls back to GET devices/status?device_id=...
+    val viaQuery = repo.checkDeviceStatus()
+    assertTrue(viaQuery is SecurityResult.Success)
+    assertEquals(DeviceStatus.APPROVED, (viaQuery as SecurityResult.Success).data.status)
+    assertEquals(listOf("GET_PATH", "GET_QUERY"), api.statusCalls)
+
+    // Falls back to POST devices/status when GET routes all return 404
+    api.statusCalls.clear()
+    api.statusQuery404Mode = true
+    api.statusResource404Mode = true
+    val viaPost = repo.checkDeviceStatus()
+    assertTrue(viaPost is SecurityResult.Success)
+    assertEquals(listOf("GET_PATH", "GET_QUERY", "GET_RESOURCE", "POST_STATUS"), api.statusCalls)
+
+    // Stops immediately if 404 indicates missing device record (not missing route)
+    api.statusCalls.clear()
+    api.status404Body = """{"code":"device_not_found","message":"Device not found"}"""
+    val deviceMissing = repo.checkDeviceStatus()
+    assertTrue(deviceMissing is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_REGISTRATION_FAILED, (deviceMissing as SecurityResult.Failure).error)
+    assertEquals(listOf("GET_PATH"), api.statusCalls)
+    assertNotNull(storage.loadDeviceIdentity())
+  }
+
+  @Test
+  fun checkDeviceStatusAll404ReturnsEndpointNotFoundAndPreservesIdentity() = runTest {
+    val api = FakeBackendApi().apply {
+      statusRoute404Mode = true
+      statusQuery404Mode = true
+      statusResource404Mode = true
+      statusPost404Mode = true
+    }
+    val (repo, storage) = createRepo(api)
+    val reg = repo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    val deviceId = (reg as SecurityResult.Success).data.deviceId
+
+    val res = repo.checkDeviceStatus()
+    assertTrue(res is SecurityResult.Failure)
+    assertEquals(SecurityError.ENDPOINT_NOT_FOUND, (res as SecurityResult.Failure).error)
+    // Registration & Keystore identity must never be deleted on API failure
+    assertEquals(deviceId, storage.loadDeviceIdentity()?.deviceId)
+  }
+
+  @Test
+  fun approvalStatesRejectedAndActivationRequiredBehaveCorrectly() = runTest {
+    val api = FakeBackendApi()
+    val (repo, storage) = createRepo(api)
+    repo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+
+    api.deviceStatus = "REJECTED"
+    val rejected = repo.checkDeviceStatus()
+    assertTrue(rejected is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_REJECTED, (rejected as SecurityResult.Failure).error)
+    assertEquals(DeviceStatus.REJECTED, storage.loadDeviceIdentity()?.status)
+
+    val blockedRejected = repo.activateDevice()
+    assertTrue(blockedRejected is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_REJECTED, (blockedRejected as SecurityResult.Failure).error)
+
+    api.deviceStatus = "ACTIVATION_REQUIRED"
+    val req = repo.checkDeviceStatus()
+    assertTrue(req is SecurityResult.Success)
+    assertEquals(DeviceStatus.ACTIVATION_REQUIRED, (req as SecurityResult.Success).data.status)
+    assertFalse(req.data.activationHandshakeCompleted)
+  }
+
+  @Test
+  fun activationHandshakeRejectsDeviceIdMismatchAndUnconfirmedStatus() = runTest {
+    val base = FakeBackendApi().apply { deviceStatus = "ACTIVATED" }
+    var mode = "mismatch"
+    val api = object : SecurityApiService by base {
+      override suspend fun activateDevice(request: DeviceActivateRequest): Response<DeviceActivateResponse> {
+        return when (mode) {
+          "mismatch" -> Response.success(
+            DeviceActivateResponse(status = "ACTIVATED", deviceId = "WRONG-DEVICE"),
+          )
+          "unconfirmed_flag" -> Response.success(
+            DeviceActivateResponse(status = "ACTIVATED", deviceId = request.deviceId, activated = false),
+          )
+          else -> Response.success(
+            DeviceActivateResponse(status = "APPROVED", deviceId = request.deviceId),
+          )
+        }
+      }
+    }
+    val storage = InMemorySecureStorage()
+    val repo = RealSecurityRepository(
+      keyIdentityProvider = InMemoryKeyIdentityProvider(),
+      secureStorage = storage,
+      apiServiceFactory = { api },
+      rootEvaluator = { RootCheckResult(false, emptyList(), base.nowMs) },
+      clock = { base.nowMs },
+    )
+    repo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    base.deviceStatus = "APPROVED"
+    repo.checkDeviceStatus()
+
+    val r1 = repo.activateDevice()
+    assertTrue(r1 is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_ACTIVATION_FAILED, (r1 as SecurityResult.Failure).error)
+    assertFalse(storage.loadDeviceIdentity()?.activationHandshakeCompleted == true)
+
+    mode = "unconfirmed_flag"
+    val r2 = repo.activateDevice()
+    assertTrue(r2 is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_ACTIVATION_FAILED, (r2 as SecurityResult.Failure).error)
+
+    mode = "still_approved"
+    val r3 = repo.activateDevice()
+    assertTrue(r3 is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_ACTIVATION_FAILED, (r3 as SecurityResult.Failure).error)
+  }
+
+  @Test
+  fun apiErrorMapperMapsPrdHttpCodes404_403_409_429_500() {
+    val err404 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(404, """{"message":"Security endpoint not found: GET /api/v1/security/devices/id/status"}""".toResponseBody("application/json".toMediaType())),
+      fallback = SecurityError.ENDPOINT_NOT_FOUND,
+    )
+    assertEquals(SecurityError.ENDPOINT_NOT_FOUND, err404.error)
+
+    val err403Act = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(403, "{}".toResponseBody("application/json".toMediaType())),
+      fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
+    )
+    assertEquals(SecurityError.DEVICE_REJECTED, err403Act.error)
+
+    val err409Status = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(409, "{}".toResponseBody("application/json".toMediaType())),
+      fallback = SecurityError.ENDPOINT_NOT_FOUND,
+    )
+    assertEquals(SecurityError.REGISTRATION_CONFLICT, err409Status.error)
+
+    val raw429 = okhttp3.Response.Builder()
+      .request(Request.Builder().url("https://ronova.cyou/api/v1/security/devices/status").build())
+      .protocol(Protocol.HTTP_1_1)
+      .code(429)
+      .message("Too Many Requests")
+      .header("Retry-After", "60")
+      .build()
+    val err429 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>("{}".toResponseBody("application/json".toMediaType()), raw429),
+      fallback = SecurityError.ENDPOINT_NOT_FOUND,
+    )
+    assertEquals(SecurityError.RATE_LIMITED, err429.error)
+    assertTrue(err429.detail?.contains("60") == true)
+
+    val err500 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(500, "{}".toResponseBody("application/json".toMediaType())),
+      fallback = SecurityError.ENDPOINT_NOT_FOUND,
+    )
+    assertEquals(SecurityError.SERVER_ERROR, err500.error)
   }
 
   private fun fakeChain(

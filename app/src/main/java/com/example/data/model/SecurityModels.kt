@@ -1,5 +1,7 @@
 package com.example.data.model
 
+import com.example.data.network.SecurityEndpoints
+
 enum class ThemePreference(val label: String) {
   SYSTEM("System"),
   LIGHT("Light"),
@@ -9,7 +11,10 @@ enum class ThemePreference(val label: String) {
 enum class DeviceStatus(val displayLabel: String) {
   UNREGISTERED("Unregistered"),
   PENDING_APPROVAL("Pending Approval"),
-  ACTIVE("Active"),
+  APPROVED("Approved"),
+  ACTIVATION_REQUIRED("Activation Required"),
+  ACTIVE("Activated"),
+  REJECTED("Rejected"),
   EXPIRED("Expired"),
   REVOKED("Revoked"),
 }
@@ -25,15 +30,21 @@ enum class SecurityError(val userMessage: String, val code: String) {
   EXPIRED_ACTIVATION_KEY("Expired Activation Key", "ERR_EXPIRED_ACTIVATION_KEY"),
   ACTIVATION_KEY_ALREADY_USED("Activation Key Already Used", "ERR_ACTIVATION_KEY_ALREADY_USED"),
   DEVICE_REGISTRATION_FAILED("Device Registration Failed", "ERR_DEVICE_REGISTRATION_FAILED"),
+  REGISTRATION_CONFLICT("Registration Conflict", "ERR_REGISTRATION_CONFLICT"),
   DEVICE_PENDING_APPROVAL("Device Pending Approval", "ERR_DEVICE_PENDING_APPROVAL"),
+  DEVICE_REJECTED("Device Approval Rejected", "ERR_DEVICE_REJECTED"),
+  DEVICE_ACTIVATION_FAILED("Device Activation Failed", "ERR_DEVICE_ACTIVATION_FAILED"),
   DEVICE_REVOKED("Device Revoked", "ERR_DEVICE_REVOKED"),
+  ENDPOINT_NOT_FOUND("API Endpoint Not Found", "ERR_ENDPOINT_NOT_FOUND"),
+  RATE_LIMITED("Too Many Requests", "ERR_RATE_LIMITED"),
+  SERVER_ERROR("Backend Server Error", "ERR_SERVER_ERROR"),
   BACKEND_CONNECTION_FAILED("Backend Connection Failed", "ERR_BACKEND_CONNECTION_FAILED"),
   SECURITY_KEY_EXPIRED("Security Key Expired", "ERR_SECURITY_KEY_EXPIRED"),
   SECURITY_KEY_ALREADY_USED("Security Key Already Used", "ERR_SECURITY_KEY_ALREADY_USED"),
   BIOMETRIC_AUTH_FAILED("Biometric Authentication Failed", "ERR_BIOMETRIC_AUTH_FAILED"),
   SESSION_EXPIRED("Session Expired", "ERR_SESSION_EXPIRED"),
   INVALID_SESSION("Invalid Session", "ERR_INVALID_SESSION"),
-  UNAUTHORIZED_REQUEST("Unauthorized Request", "ERR_UNAUTHORIZED_REQUEST"),
+  UNAUTHORIZED_REQUEST("Authentication Required", "ERR_UNAUTHORIZED_REQUEST"),
   INVALID_ENDPOINT_URL("Backend Connection Failed", "ERR_INVALID_HTTPS_URL"),
   INVALID_BROWSER_CHALLENGE("Invalid Authentication Request", "ERR_INVALID_CHALLENGE"),
   CHALLENGE_EXPIRED("Authentication Request Expired", "ERR_CHALLENGE_EXPIRED"),
@@ -108,6 +119,7 @@ data class DeviceIdentity(
   val lastVerifiedAtEpochMs: Long?,
   val lastSyncAtEpochMs: Long?,
   val adminRootCheckRequired: Boolean = false,
+  val activationHandshakeCompleted: Boolean = false,
 )
 
 data class RootCheckResult(
@@ -126,8 +138,8 @@ data class AppSettings(
   val apiBaseUrl: String = DEFAULT_API_BASE_URL,
 ) {
   companion object {
-    const val DEFAULT_API_BASE_URL = "https://ronova.cyou/api/v1/security/"
-    const val ADMIN_PANEL_URL = "https://ronova.cyou/admin"
+    const val DEFAULT_API_BASE_URL = SecurityEndpoints.DEFAULT_API_BASE_URL
+    const val ADMIN_PANEL_URL = SecurityEndpoints.ADMIN_PANEL_URL
     const val KEY_VALIDITY_SECONDS = 300L
     const val CLIPBOARD_CLEAR_DELAY_MS = 30_000L
   }

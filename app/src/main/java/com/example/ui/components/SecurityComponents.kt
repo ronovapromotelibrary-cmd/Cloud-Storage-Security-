@@ -310,9 +310,9 @@ fun ConnectionIndicatorRow(
 ) {
   val deviceTone = when (deviceStatus) {
     DeviceStatus.ACTIVE -> BadgeTone.SUCCESS
+    DeviceStatus.APPROVED, DeviceStatus.ACTIVATION_REQUIRED -> BadgeTone.INFO
     DeviceStatus.PENDING_APPROVAL -> BadgeTone.WARNING
-    DeviceStatus.REVOKED -> BadgeTone.ERROR
-    DeviceStatus.EXPIRED -> BadgeTone.ERROR
+    DeviceStatus.REJECTED, DeviceStatus.REVOKED, DeviceStatus.EXPIRED -> BadgeTone.ERROR
     DeviceStatus.UNREGISTERED -> BadgeTone.NEUTRAL
   }
   val connTone = when (connectionState) {
@@ -494,7 +494,8 @@ fun SecurityFeedbackBanner(
     val isError = error != null
     val isWarning = error == SecurityError.DEVICE_PENDING_APPROVAL ||
       error == SecurityError.SECURITY_KEY_EXPIRED ||
-      error == SecurityError.EXPIRED_ACTIVATION_KEY
+      error == SecurityError.EXPIRED_ACTIVATION_KEY ||
+      error == SecurityError.RATE_LIMITED
     val (bg, fg, border) = when {
       isWarning -> Triple(brand.warningBg, brand.warning, brand.inputBorder)
       isError -> Triple(brand.errorBg, brand.error, brand.error.copy(alpha = 0.3f))

@@ -92,7 +92,9 @@ class MainActivity : FragmentActivity() {
           onSelectTheme = viewModel::updateThemePreference,
           onRegisterDevice = viewModel::registerDevice,
           onCheckExistingRegistration = viewModel::verifyExistingRegistration,
-          onCheckApproval = viewModel::checkApprovalAndActivate,
+          onCheckApprovalStatus = viewModel::checkApprovalStatus,
+          onActivateDevice = viewModel::activateDevice,
+          onContinueAfterActivation = viewModel::continueAfterActivation,
           onCompleteBiometricSetup = viewModel::completeBiometricSetup,
           onRequestBiometric = { onVerified ->
             BiometricHelper.authenticate(

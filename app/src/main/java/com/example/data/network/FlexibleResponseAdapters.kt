@@ -54,6 +54,10 @@ object FlexibleResponseAdapters {
       .add(DeviceActivateResponse::class.java, mapAdapter { map ->
         DeviceActivateResponse(
           status = map.string("status", "device_status", "deviceStatus", "state") ?: "",
+          deviceId = map.string("device_id", "deviceId", "id"),
+          publicKeyFingerprint = map.string("public_key_fingerprint", "publicKeyFingerprint", "key_fingerprint", "fingerprint"),
+          activated = map.bool("activated", "is_activated", "isActivated"),
+          success = map.bool("success", "ok"),
           sessionToken = map.string("session_token", "sessionToken", "token", "access_token", "accessToken"),
           sessionExpiresAtEpochMs = map.epochMillis(
             "session_expires_at", "sessionExpiresAt", "expires_at", "expiresAt",
@@ -65,8 +69,9 @@ object FlexibleResponseAdapters {
       .add(DeviceStatusResponse::class.java, mapAdapter { map ->
         DeviceStatusResponse(
           deviceId = map.string("device_id", "deviceId", "id").orEmpty(),
-          status = map.string("status", "device_status", "deviceStatus", "state") ?: "",
-          lastVerifiedAtEpochMs = map.epochMillis("last_verified_at", "lastVerifiedAt", "verified_at", "verifiedAt"),
+          status = map.string("status", "device_status", "deviceStatus", "approval_status", "approvalStatus", "state") ?: "",
+          lastVerifiedAtEpochMs = map.epochMillis("last_verified_at", "lastVerifiedAt", "verified_at", "verifiedAt", "activated_at", "activatedAt"),
+          approvedAtEpochMs = map.epochMillis("approved_at", "approvedAt"),
           sessionExpiresAtEpochMs = map.epochMillis(
             "session_expires_at", "sessionExpiresAt", "expires_at", "expiresAt",
           ),
@@ -74,6 +79,8 @@ object FlexibleResponseAdapters {
           keyTtlSeconds = map.long("key_ttl_seconds", "keyTtlSeconds", "ttl_seconds", "ttlSeconds"),
           requireRootCheck = map.bool("require_root_check", "requireRootCheck") ?: false,
           revokedReason = map.string("revoked_reason", "revokedReason", "reason"),
+          rejectedReason = map.string("rejected_reason", "rejectedReason"),
+          message = map.string("message", "msg", "detail"),
         )
       })
       .add(SecurityKeyResponse::class.java, mapAdapter { map ->

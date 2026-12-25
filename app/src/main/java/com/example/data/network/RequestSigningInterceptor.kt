@@ -1,5 +1,6 @@
 package com.example.data.network
 
+import com.example.data.network.SecurityEndpoints
 import com.example.data.security.CryptoUtils
 import com.example.data.security.KeyIdentityProvider
 import okhttp3.Interceptor
@@ -51,8 +52,8 @@ class RequestSigningInterceptor(
     }
 
     val encodedPath = original.url.encodedPath
-    val isRegistrationEndpoint = encodedPath.endsWith("/devices/register") ||
-      encodedPath.equals("/devices/register", ignoreCase = true)
+    val isRegistrationEndpoint = encodedPath.endsWith("/${SecurityEndpoints.DEVICES_REGISTER}") ||
+      encodedPath.equals("/${SecurityEndpoints.DEVICES_REGISTER}", ignoreCase = true)
 
     if (!isRegistrationEndpoint) {
       val token = sessionTokenProvider()

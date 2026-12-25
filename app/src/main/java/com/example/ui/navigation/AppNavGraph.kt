@@ -69,7 +69,9 @@ fun AppNavGraph(
   onSelectTheme: (ThemePreference) -> Unit,
   onRegisterDevice: (String, String) -> Unit,
   onCheckExistingRegistration: () -> Unit,
-  onCheckApproval: () -> Unit,
+  onCheckApprovalStatus: () -> Unit,
+  onActivateDevice: () -> Unit,
+  onContinueAfterActivation: () -> Unit,
   onCompleteBiometricSetup: (Boolean, Boolean) -> Unit,
   onRequestBiometric: (onSuccess: () -> Unit) -> Unit,
   onCopyKey: (SecurityKeyRecord) -> Unit,
@@ -225,7 +227,9 @@ fun AppNavGraph(
           composable(AppRoutes.ACTIVATION) {
             ActivationScreen(
               uiState = uiState,
-              onCheckApproval = onCheckApproval,
+              onCheckApprovalStatus = onCheckApprovalStatus,
+              onActivateDevice = onActivateDevice,
+              onContinueAfterActivation = onContinueAfterActivation,
               onOpenAdminPanel = onOpenAdminPanel,
               onResetRegistration = onUnregisterDevice,
               onDismissBanner = onDismissBanner,

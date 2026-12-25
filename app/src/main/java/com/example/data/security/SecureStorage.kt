@@ -108,6 +108,7 @@ class AndroidSecureStorage(
       put("lastVerifiedAtEpochMs", identity.lastVerifiedAtEpochMs ?: JSONObject.NULL)
       put("lastSyncAtEpochMs", identity.lastSyncAtEpochMs ?: JSONObject.NULL)
       put("adminRootCheckRequired", identity.adminRootCheckRequired)
+      put("activationHandshakeCompleted", identity.activationHandshakeCompleted)
     }
     writeEncrypted(KEY_DEVICE_IDENTITY, json.toString())
   }
@@ -116,6 +117,8 @@ class AndroidSecureStorage(
     val raw = readEncrypted(KEY_DEVICE_IDENTITY) ?: return null
     return runCatching {
       val json = JSONObject(raw)
+      val status = runCatching { DeviceStatus.valueOf(json.getString("status")) }
+        .getOrDefault(DeviceStatus.PENDING_APPROVAL)
       DeviceIdentity(
         deviceId = json.getString("deviceId"),
         deviceName = json.getString("deviceName"),
@@ -126,11 +129,15 @@ class AndroidSecureStorage(
         registeredAtEpochMs = json.getLong("registeredAtEpochMs"),
         androidVersion = json.getString("androidVersion"),
         apiLevel = json.getInt("apiLevel"),
-        status = DeviceStatus.valueOf(json.getString("status")),
+        status = status,
         sessionExpiresAtEpochMs = json.optLong("sessionExpiresAtEpochMs").takeIf { !json.isNull("sessionExpiresAtEpochMs") && it > 0L },
         lastVerifiedAtEpochMs = json.optLong("lastVerifiedAtEpochMs").takeIf { !json.isNull("lastVerifiedAtEpochMs") && it > 0L },
         lastSyncAtEpochMs = json.optLong("lastSyncAtEpochMs").takeIf { !json.isNull("lastSyncAtEpochMs") && it > 0L },
         adminRootCheckRequired = json.optBoolean("adminRootCheckRequired", false),
+        activationHandshakeCompleted = json.optBoolean(
+          "activationHandshakeCompleted",
+          status == DeviceStatus.ACTIVE,
+        ),
       )
     }.getOrNull()
   }

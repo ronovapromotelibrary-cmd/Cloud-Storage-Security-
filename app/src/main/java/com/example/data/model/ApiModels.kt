@@ -30,16 +30,29 @@ data class DeviceRegisterResponse(
 )
 
 @JsonClass(generateAdapter = true)
+data class DeviceStatusRequest(
+  @Json(name = "device_id") val deviceId: String,
+)
+
+@JsonClass(generateAdapter = true)
 data class DeviceActivateRequest(
   @Json(name = "device_id") val deviceId: String,
   @Json(name = "challenge_signature") val challengeSignature: String,
   @Json(name = "timestamp") val timestampEpochMs: Long,
   @Json(name = "biometric_enabled") val biometricEnabled: Boolean,
+  @Json(name = "challenge_nonce") val challengeNonce: String? = null,
+  @Json(name = "public_key") val publicKeyBase64: String? = null,
+  @Json(name = "public_key_fingerprint") val publicKeyFingerprint: String? = null,
+  @Json(name = "signature_alg") val signatureAlg: String = "SHA256withECDSA",
 )
 
 @JsonClass(generateAdapter = true)
 data class DeviceActivateResponse(
   @Json(name = "status") val status: String,
+  @Json(name = "device_id") val deviceId: String? = null,
+  @Json(name = "public_key_fingerprint") val publicKeyFingerprint: String? = null,
+  @Json(name = "activated") val activated: Boolean? = null,
+  @Json(name = "success") val success: Boolean? = null,
   @Json(name = "session_token") val sessionToken: String? = null,
   @Json(name = "session_expires_at") val sessionExpiresAtEpochMs: Long? = null,
   @Json(name = "verified_at") val verifiedAtEpochMs: Long? = null,
@@ -51,11 +64,14 @@ data class DeviceStatusResponse(
   @Json(name = "device_id") val deviceId: String,
   @Json(name = "status") val status: String,
   @Json(name = "last_verified_at") val lastVerifiedAtEpochMs: Long? = null,
+  @Json(name = "approved_at") val approvedAtEpochMs: Long? = null,
   @Json(name = "session_expires_at") val sessionExpiresAtEpochMs: Long? = null,
   @Json(name = "server_time") val serverTimeEpochMs: Long? = null,
   @Json(name = "key_ttl_seconds") val keyTtlSeconds: Long? = null,
   @Json(name = "require_root_check") val requireRootCheck: Boolean = false,
   @Json(name = "revoked_reason") val revokedReason: String? = null,
+  @Json(name = "rejected_reason") val rejectedReason: String? = null,
+  @Json(name = "message") val message: String? = null,
 )
 
 @JsonClass(generateAdapter = true)

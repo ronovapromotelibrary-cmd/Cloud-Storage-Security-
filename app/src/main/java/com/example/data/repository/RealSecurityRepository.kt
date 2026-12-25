@@ -12,6 +12,9 @@ import com.example.data.model.DeviceIdentity
 import com.example.data.model.DeviceRegisterRequest
 import com.example.data.model.DeviceRenewRequest
 import com.example.data.model.DeviceStatus
+import com.example.data.model.DeviceStatusRequest
+import com.example.data.model.DeviceStatusResponse
+import com.example.data.model.DeviceRevocationResponse
 import com.example.data.model.DeviceUnregisterRequest
 import com.example.data.model.RootCheckResult
 import com.example.data.model.SecurityError
@@ -23,9 +26,11 @@ import com.example.data.model.SecurityResult
 import com.example.data.network.ApiClientFactory
 import com.example.data.network.ApiErrorMapper
 import com.example.data.network.SecurityApiService
+import com.example.data.network.SecurityEndpoints
 import com.example.data.security.CryptoUtils
 import com.example.data.security.KeyIdentityProvider
 import com.example.data.security.RootDetector
+import retrofit2.Response
 import com.example.data.security.SecureStorage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -174,6 +179,7 @@ class RealSecurityRepository(
         lastVerifiedAtEpochMs = if (mappedStatus == DeviceStatus.ACTIVE) now else null,
         lastSyncAtEpochMs = now,
         adminRootCheckRequired = body.requireRootCheck,
+        activationHandshakeCompleted = false,
       )
       secureStorage.saveDeviceIdentity(identity)
       if (!body.sessionToken.isNullOrBlank()) {
@@ -202,12 +208,12 @@ class RealSecurityRepository(
     val startMs = clock()
 
     return@withContext try {
-      val response = api.checkDeviceStatus(keyInfo.deviceId)
+      val response = fetchStatusWithFallback(api, keyInfo.deviceId)
       val latency = (clock() - startMs).coerceAtLeast(1L)
       if (!response.isSuccessful) {
         return@withContext ApiErrorMapper.mapHttpFailure(
           response,
-          fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
+          fallback = SecurityError.ENDPOINT_NOT_FOUND,
         )
       }
       val body = response.body()
@@ -215,6 +221,12 @@ class RealSecurityRepository(
           SecurityError.DEVICE_REGISTRATION_FAILED,
           "Backend returned no registration record for this device.",
         )
+      if (body.deviceId.isNotBlank() && body.deviceId != keyInfo.deviceId) {
+        return@withContext SecurityResult.Failure(
+          SecurityError.DEVICE_ACTIVATION_FAILED,
+          "Backend returned a mismatched Device ID.",
+        )
+      }
       val mappedStatus = parseDeviceStatus(body.status)
       if (mappedStatus == DeviceStatus.UNREGISTERED) {
         return@withContext SecurityResult.Failure(
@@ -239,12 +251,17 @@ class RealSecurityRepository(
         lastVerifiedAtEpochMs = body.lastVerifiedAtEpochMs,
         lastSyncAtEpochMs = now,
         adminRootCheckRequired = body.requireRootCheck,
+        activationHandshakeCompleted = mappedStatus == DeviceStatus.ACTIVE && body.lastVerifiedAtEpochMs != null,
       )
       secureStorage.saveDeviceIdentity(recovered)
       when (mappedStatus) {
         DeviceStatus.REVOKED -> SecurityResult.Failure(
           SecurityError.DEVICE_REVOKED,
-          body.revokedReason ?: "This device has been revoked from the Admin Panel.",
+          body.revokedReason ?: body.message ?: "This device has been revoked from the Admin Panel.",
+        )
+        DeviceStatus.REJECTED -> SecurityResult.Failure(
+          SecurityError.DEVICE_REJECTED,
+          body.rejectedReason ?: body.message ?: "Device approval was rejected in the Admin Panel.",
         )
         else -> SecurityResult.Success(recovered, latencyMs = latency)
       }
@@ -256,16 +273,48 @@ class RealSecurityRepository(
   override suspend fun activateDevice(): SecurityResult<DeviceIdentity> = withContext(Dispatchers.IO) {
     val current = secureStorage.loadDeviceIdentity()
       ?: return@withContext SecurityResult.Failure(SecurityError.DEVICE_REGISTRATION_FAILED)
+
+    // Never bypass Admin Panel Approval or allow activation of rejected/revoked devices.
+    when (current.status) {
+      DeviceStatus.REVOKED -> return@withContext SecurityResult.Failure(
+        SecurityError.DEVICE_REVOKED,
+        "This device has been revoked and cannot be activated.",
+      )
+      DeviceStatus.REJECTED -> return@withContext SecurityResult.Failure(
+        SecurityError.DEVICE_REJECTED,
+        "This device was rejected by an administrator and cannot be activated.",
+      )
+      DeviceStatus.PENDING_APPROVAL, DeviceStatus.UNREGISTERED -> return@withContext SecurityResult.Failure(
+        SecurityError.DEVICE_PENDING_APPROVAL,
+        "Admin Panel approval is required before activating this device.",
+      )
+      else -> Unit
+    }
+
+    // Verify existing Hardware Keystore Identity still exists and matches registered key.
+    val keyInfo = keyIdentityProvider.getIdentityInfo()
+      ?: return@withContext SecurityResult.Failure(
+        SecurityError.DEVICE_ACTIVATION_FAILED,
+        "Hardware Keystore identity not found. Your registration was not deleted.",
+      )
+    if (keyInfo.publicKeyFingerprint != current.publicKeyFingerprint) {
+      return@withContext SecurityResult.Failure(
+        SecurityError.DEVICE_ACTIVATION_FAILED,
+        "Keystore public key fingerprint mismatch. Activation aborted for security.",
+      )
+    }
+
     val apiResult = getApiService()
     if (apiResult is SecurityResult.Failure) return@withContext apiResult
     val api = (apiResult as SecurityResult.Success).data
     val settings = secureStorage.getSettings()
     val timestamp = clock()
-    val challengePayload = "ACTIVATE|${current.deviceId}|$timestamp"
+    val nonce = UUID.randomUUID().toString()
+    val challengePayload = "ACTIVATE|${current.deviceId}|$timestamp|$nonce|${current.publicKeyFingerprint}"
     val signature = runCatching { keyIdentityProvider.signCanonicalString(challengePayload) }
       .getOrElse {
         return@withContext SecurityResult.Failure(
-          SecurityError.DEVICE_REGISTRATION_FAILED,
+          SecurityError.DEVICE_ACTIVATION_FAILED,
           "Failed to sign activation challenge with Android Keystore.",
         )
       }
@@ -278,33 +327,115 @@ class RealSecurityRepository(
             challengeSignature = signature,
             timestampEpochMs = timestamp,
             biometricEnabled = settings.biometricEnabled,
+            challengeNonce = nonce,
+            publicKeyBase64 = current.publicKeyBase64,
+            publicKeyFingerprint = current.publicKeyFingerprint,
+            signatureAlg = "SHA256withECDSA",
           ),
         )
         val latency = (clock() - timestamp).coerceAtLeast(1L)
         if (!response.isSuccessful) {
           return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
             response,
-            fallback = SecurityError.DEVICE_PENDING_APPROVAL,
+            fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
           )
         }
         val body = response.body()
-          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.DEVICE_REGISTRATION_FAILED)
+          ?: return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            "Empty activation handshake response received from backend.",
+          )
+
+        // Never mark activated based only on HTTP 200 — verify identity & backend state explicitly.
+        if (!body.deviceId.isNullOrBlank() && body.deviceId != current.deviceId) {
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            "Activation response Device ID mismatch. Device remains inactive.",
+          )
+        }
+        if (
+          !body.publicKeyFingerprint.isNullOrBlank() &&
+          !body.publicKeyFingerprint.equals(current.publicKeyFingerprint, ignoreCase = true)
+        ) {
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            "Activation response public key fingerprint mismatch. Device remains inactive.",
+          )
+        }
+        if (body.activated == false || body.success == false) {
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            body.message ?: "Backend did not confirm cryptographic activation.",
+          )
+        }
+
         val mappedStatus = parseDeviceStatus(body.status)
+        if (mappedStatus == DeviceStatus.REVOKED) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = DeviceStatus.REVOKED,
+              activationHandshakeCompleted = false,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          secureStorage.saveCurrentKey(null)
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_REVOKED,
+            body.message ?: "This device has been revoked from the Admin Panel.",
+          )
+        }
+        if (mappedStatus == DeviceStatus.REJECTED) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = DeviceStatus.REJECTED,
+              activationHandshakeCompleted = false,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_REJECTED,
+            body.message ?: "Device approval was rejected in the Admin Panel.",
+          )
+        }
+        if (mappedStatus == DeviceStatus.PENDING_APPROVAL) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = DeviceStatus.PENDING_APPROVAL,
+              activationHandshakeCompleted = false,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_PENDING_APPROVAL,
+            body.message ?: "Admin Panel approval is still pending.",
+          )
+        }
+        if (mappedStatus != DeviceStatus.ACTIVE) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = mappedStatus,
+              activationHandshakeCompleted = false,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            body.message ?: "Backend did not return ACTIVATED status after challenge verification.",
+          )
+        }
+
         if (!body.sessionToken.isNullOrBlank()) {
           secureStorage.saveSessionToken(body.sessionToken)
         }
         val updated = current.copy(
-          status = mappedStatus,
+          status = DeviceStatus.ACTIVE,
           sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
           lastVerifiedAtEpochMs = body.verifiedAtEpochMs ?: clock(),
           lastSyncAtEpochMs = clock(),
+          activationHandshakeCompleted = true,
         )
         secureStorage.saveDeviceIdentity(updated)
-        when (mappedStatus) {
-          DeviceStatus.REVOKED -> SecurityResult.Failure(SecurityError.DEVICE_REVOKED)
-          DeviceStatus.PENDING_APPROVAL -> SecurityResult.Failure(SecurityError.DEVICE_PENDING_APPROVAL)
-          else -> SecurityResult.Success(updated, latencyMs = latency)
-        }
+        SecurityResult.Success(updated, latencyMs = latency)
       } catch (e: Exception) {
         ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
@@ -321,26 +452,47 @@ class RealSecurityRepository(
 
     return@withContext executeWithSessionRetry(biometricVerified = false) {
       try {
-        val response = api.checkDeviceStatus(current.deviceId)
+        val response = fetchStatusWithFallback(api, current.deviceId)
         val latency = (clock() - startMs).coerceAtLeast(1L)
         if (!response.isSuccessful) {
-          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(response)
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
+            response,
+            fallback = SecurityError.ENDPOINT_NOT_FOUND,
+          )
         }
         val body = response.body()
           ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
+        if (body.deviceId.isNotBlank() && body.deviceId != current.deviceId) {
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            "Backend returned a status record for a different Device ID.",
+          )
+        }
         val mappedStatus = parseDeviceStatus(body.status)
+        val handshakeDone = when (mappedStatus) {
+          DeviceStatus.ACTIVE -> current.activationHandshakeCompleted || body.lastVerifiedAtEpochMs != null
+          else -> false
+        }
         val updated = current.copy(
           status = mappedStatus,
-          lastVerifiedAtEpochMs = body.lastVerifiedAtEpochMs ?: current.lastVerifiedAtEpochMs,
+          lastVerifiedAtEpochMs = body.lastVerifiedAtEpochMs ?: body.approvedAtEpochMs ?: current.lastVerifiedAtEpochMs,
           sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
           lastSyncAtEpochMs = clock(),
           adminRootCheckRequired = body.requireRootCheck,
+          activationHandshakeCompleted = handshakeDone,
         )
         secureStorage.saveDeviceIdentity(updated)
         when (mappedStatus) {
-          DeviceStatus.REVOKED -> SecurityResult.Failure(
-            SecurityError.DEVICE_REVOKED,
-            body.revokedReason ?: "This device has been revoked from the Admin Panel.",
+          DeviceStatus.REVOKED -> {
+            secureStorage.saveCurrentKey(null)
+            SecurityResult.Failure(
+              SecurityError.DEVICE_REVOKED,
+              body.revokedReason ?: body.message ?: "This device has been revoked from the Admin Panel.",
+            )
+          }
+          DeviceStatus.REJECTED -> SecurityResult.Failure(
+            SecurityError.DEVICE_REJECTED,
+            body.rejectedReason ?: body.message ?: "Device approval was rejected in the Admin Panel.",
           )
           else -> SecurityResult.Success(updated, latencyMs = latency)
         }
@@ -360,15 +512,24 @@ class RealSecurityRepository(
 
     return@withContext executeWithSessionRetry(biometricVerified = false) {
       try {
-        val response = api.checkDeviceRevocation(current.deviceId)
+        val response = fetchRevocationWithFallback(api, current.deviceId)
         val latency = (clock() - startMs).coerceAtLeast(1L)
         if (!response.isSuccessful) {
-          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(response)
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
+            response,
+            fallback = SecurityError.ENDPOINT_NOT_FOUND,
+          )
         }
         val body = response.body()
           ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
         if (body.revoked) {
-          secureStorage.saveDeviceIdentity(current.copy(status = DeviceStatus.REVOKED, lastSyncAtEpochMs = clock()))
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = DeviceStatus.REVOKED,
+              activationHandshakeCompleted = false,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
           secureStorage.saveCurrentKey(null)
           SecurityResult.Failure(
             SecurityError.DEVICE_REVOKED,
@@ -391,7 +552,10 @@ class RealSecurityRepository(
     if (current.status == DeviceStatus.REVOKED) {
       return@withContext SecurityResult.Failure(SecurityError.DEVICE_REVOKED)
     }
-    if (current.status == DeviceStatus.PENDING_APPROVAL) {
+    if (current.status == DeviceStatus.REJECTED) {
+      return@withContext SecurityResult.Failure(SecurityError.DEVICE_REJECTED)
+    }
+    if (current.status != DeviceStatus.ACTIVE) {
       return@withContext SecurityResult.Failure(SecurityError.DEVICE_PENDING_APPROVAL)
     }
 
@@ -611,7 +775,7 @@ class RealSecurityRepository(
           if (body == null || !body.hasPending || body.challengeId.isNullOrBlank() || body.nonce.isNullOrBlank()) {
             return@executeWithSessionRetry SecurityResult.Success(null, latencyMs = latency)
           }
-          val origin = body.origin ?: "https://ronova.cyou"
+          val origin = body.origin ?: SecurityEndpoints.ADMIN_ORIGIN
           val issuedAt = body.issuedAtEpochMs ?: startMs
           val expiresAt = body.expiresAtEpochMs ?: (issuedAt + 180_000L)
           val challenge = BrowserAuthChallenge(
@@ -826,10 +990,53 @@ class RealSecurityRepository(
     }
   }
 
+  /**
+   * Tries alternate read-only status route conventions only when the backend router
+   * specifically returns HTTP 404 (not "device not found"). Never fabricates success.
+   */
+  private suspend fun fetchStatusWithFallback(
+    api: SecurityApiService,
+    deviceId: String,
+  ): Response<DeviceStatusResponse> {
+    val primary = api.checkDeviceStatus(deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(primary)) return primary
+
+    val byQuery = api.checkDeviceStatusByQuery(deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byQuery)) return byQuery
+
+    val byResource = api.checkDeviceStatusByResource(deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byResource)) return byResource
+
+    val byPost = api.checkDeviceStatusPost(DeviceStatusRequest(deviceId = deviceId))
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byPost)) return byPost
+
+    // All read-only status route shapes returned 404; return the primary error for accurate diagnostics.
+    return primary
+  }
+
+  private suspend fun fetchRevocationWithFallback(
+    api: SecurityApiService,
+    deviceId: String,
+  ): Response<DeviceRevocationResponse> {
+    val primary = api.checkDeviceRevocation(deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(primary)) return primary
+
+    val byQuery = api.checkDeviceRevocationByQuery(deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byQuery)) return byQuery
+
+    val byPost = api.checkDeviceRevocationPost(DeviceStatusRequest(deviceId = deviceId))
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byPost)) return byPost
+
+    return primary
+  }
+
   private fun parseDeviceStatus(raw: String): DeviceStatus {
     return when (raw.trim().uppercase()) {
-      "ACTIVE", "APPROVED", "ACTIVATED" -> DeviceStatus.ACTIVE
+      "ACTIVE", "ACTIVATED" -> DeviceStatus.ACTIVE
+      "APPROVED", "ADMIN_APPROVED" -> DeviceStatus.APPROVED
+      "ACTIVATION_REQUIRED", "READY_FOR_ACTIVATION", "AWAITING_ACTIVATION" -> DeviceStatus.ACTIVATION_REQUIRED
       "PENDING", "PENDING_APPROVAL", "AWAITING_APPROVAL" -> DeviceStatus.PENDING_APPROVAL
+      "REJECTED", "DENIED" -> DeviceStatus.REJECTED
       "REVOKED", "BLOCKED", "DISABLED" -> DeviceStatus.REVOKED
       "EXPIRED" -> DeviceStatus.EXPIRED
       else -> DeviceStatus.PENDING_APPROVAL
