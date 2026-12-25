@@ -184,6 +184,7 @@ class SecurityViewModel(
   }
 
   fun registerDevice(activationKey: String, deviceLabel: String) {
+    if (_uiState.value.isLoading) return
     viewModelScope.launch {
       _uiState.update {
         it.copy(
@@ -228,6 +229,61 @@ class SecurityViewModel(
               lastError = result.error,
               lastErrorDetail = result.detail,
             )
+          }
+        }
+      }
+    }
+  }
+
+  fun verifyExistingRegistration() {
+    if (_uiState.value.isLoading) return
+    viewModelScope.launch {
+      _uiState.update {
+        it.copy(
+          isLoading = true,
+          loadingMessage = "Checking if this device is already registered...",
+          lastError = null,
+          lastErrorDetail = null,
+          connectionState = ConnectionState.SYNCING,
+        )
+      }
+      when (val result = repository.syncExistingRegistration()) {
+        is SecurityResult.Success -> {
+          val identity = result.data
+          _uiState.update {
+            it.copy(
+              isLoading = false,
+              loadingMessage = null,
+              deviceIdentity = identity,
+              connectionState = ConnectionState.ONLINE,
+              lastLatencyMs = result.latencyMs,
+              statusMessage = if (identity.status == DeviceStatus.ACTIVE) {
+                "Existing device registration verified."
+              } else {
+                "Existing registration found. Awaiting Admin Panel approval."
+              },
+            )
+          }
+          _navEvent.value = when (identity.status) {
+            DeviceStatus.ACTIVE -> NavigationEvent.ToBiometricSetup
+            DeviceStatus.REVOKED -> NavigationEvent.ToDeviceRevoked
+            else -> NavigationEvent.ToActivation
+          }
+        }
+        is SecurityResult.Failure -> {
+          val offline = result.error == SecurityError.BACKEND_CONNECTION_FAILED ||
+            result.error == SecurityError.INVALID_ENDPOINT_URL
+          _uiState.update {
+            it.copy(
+              isLoading = false,
+              loadingMessage = null,
+              connectionState = if (offline) ConnectionState.OFFLINE else ConnectionState.ONLINE,
+              lastError = result.error,
+              lastErrorDetail = result.detail,
+            )
+          }
+          if (result.error == SecurityError.DEVICE_REVOKED) {
+            _navEvent.value = NavigationEvent.ToDeviceRevoked
           }
         }
       }

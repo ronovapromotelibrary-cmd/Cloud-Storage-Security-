@@ -31,6 +31,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class RealSecurityRepository(
   private val keyIdentityProvider: KeyIdentityProvider,
@@ -49,6 +50,7 @@ class RealSecurityRepository(
 
   private var cachedBaseUrl: String? = null
   private var cachedApiService: SecurityApiService? = null
+  private val registrationInFlight = AtomicBoolean(false)
 
   private suspend fun getApiService(): SecurityResult<SecurityApiService> {
     val configuredUrl = secureStorage.getSettings().apiBaseUrl
@@ -93,34 +95,40 @@ class RealSecurityRepository(
     activationKey: String,
     deviceLabel: String,
   ): SecurityResult<DeviceIdentity> = withContext(Dispatchers.IO) {
-    val normalizedKey = CryptoUtils.normalizeActivationKey(activationKey)
-    if (!CryptoUtils.isValidActivationKeyFormat(normalizedKey)) {
+    if (!registrationInFlight.compareAndSet(false, true)) {
       return@withContext SecurityResult.Failure(
-        SecurityError.INVALID_ACTIVATION_KEY,
-        "Enter a valid one-time activation key generated from the Admin Panel.",
+        SecurityError.DEVICE_REGISTRATION_FAILED,
+        "A registration request is already in progress.",
       )
     }
-
-    val apiResult = getApiService()
-    if (apiResult is SecurityResult.Failure) return@withContext apiResult
-    val api = (apiResult as SecurityResult.Success).data
-
-    val settings = secureStorage.getSettings()
-    val rootCheck = if (settings.rootDetectionEnabled) evaluateRootIntegrity() else null
-    val keyInfo = runCatching { keyIdentityProvider.ensureIdentityExists() }
-      .getOrElse {
+    try {
+      val normalizedKey = CryptoUtils.normalizeActivationKey(activationKey)
+      if (!CryptoUtils.isValidActivationKeyFormat(normalizedKey)) {
         return@withContext SecurityResult.Failure(
-          SecurityError.DEVICE_REGISTRATION_FAILED,
-          "Unable to create hardware-backed device identity.",
+          SecurityError.INVALID_ACTIVATION_KEY,
+          "Enter a valid one-time activation key generated from the Admin Panel.",
         )
       }
 
-    val cleanLabel = deviceLabel.trim().ifBlank {
-      "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().ifBlank { "Android Device" }
-    }
+      val apiResult = getApiService()
+      if (apiResult is SecurityResult.Failure) return@withContext apiResult
+      val api = (apiResult as SecurityResult.Success).data
 
-    val startMs = clock()
-    return@withContext try {
+      val settings = secureStorage.getSettings()
+      val rootCheck = if (settings.rootDetectionEnabled) evaluateRootIntegrity() else null
+      val keyInfo = runCatching { keyIdentityProvider.ensureIdentityExists() }
+        .getOrElse {
+          return@withContext SecurityResult.Failure(
+            SecurityError.DEVICE_REGISTRATION_FAILED,
+            "Unable to create hardware-backed device identity.",
+          )
+        }
+
+      val cleanLabel = deviceLabel.trim().ifBlank {
+        "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().ifBlank { "Android Device" }
+      }
+
+      val startMs = clock()
       val response = api.registerDevice(
         DeviceRegisterRequest(
           activationKey = normalizedKey,
@@ -174,6 +182,72 @@ class RealSecurityRepository(
         secureStorage.saveSessionToken(null)
       }
       SecurityResult.Success(identity, latencyMs = latency)
+    } catch (e: Exception) {
+      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
+    } finally {
+      registrationInFlight.set(false)
+    }
+  }
+
+  override suspend fun syncExistingRegistration(): SecurityResult<DeviceIdentity> = withContext(Dispatchers.IO) {
+    val keyInfo = keyIdentityProvider.getIdentityInfo()
+      ?: return@withContext SecurityResult.Failure(
+        SecurityError.DEVICE_REGISTRATION_FAILED,
+        "No existing EC P-256 device identity found. Enter a fresh activation key to register.",
+      )
+
+    val apiResult = getApiService()
+    if (apiResult is SecurityResult.Failure) return@withContext apiResult
+    val api = (apiResult as SecurityResult.Success).data
+    val startMs = clock()
+
+    return@withContext try {
+      val response = api.checkDeviceStatus(keyInfo.deviceId)
+      val latency = (clock() - startMs).coerceAtLeast(1L)
+      if (!response.isSuccessful) {
+        return@withContext ApiErrorMapper.mapHttpFailure(
+          response,
+          fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
+        )
+      }
+      val body = response.body()
+        ?: return@withContext SecurityResult.Failure(
+          SecurityError.DEVICE_REGISTRATION_FAILED,
+          "Backend returned no registration record for this device.",
+        )
+      val mappedStatus = parseDeviceStatus(body.status)
+      if (mappedStatus == DeviceStatus.UNREGISTERED) {
+        return@withContext SecurityResult.Failure(
+          SecurityError.DEVICE_REGISTRATION_FAILED,
+          "This device is not registered yet. Enter a fresh activation key.",
+        )
+      }
+      val now = clock()
+      val label = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().ifBlank { "Android Device" }
+      val recovered = DeviceIdentity(
+        deviceId = body.deviceId.ifBlank { keyInfo.deviceId },
+        deviceName = label,
+        publicKeyBase64 = keyInfo.publicKeyBase64,
+        publicKeyFingerprint = keyInfo.publicKeyFingerprint,
+        algorithm = keyInfo.algorithm,
+        keystoreBacking = keyInfo.keystoreBacking,
+        registeredAtEpochMs = now,
+        androidVersion = "Android ${Build.VERSION.RELEASE ?: "8+"}",
+        apiLevel = Build.VERSION.SDK_INT,
+        status = mappedStatus,
+        sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs,
+        lastVerifiedAtEpochMs = body.lastVerifiedAtEpochMs,
+        lastSyncAtEpochMs = now,
+        adminRootCheckRequired = body.requireRootCheck,
+      )
+      secureStorage.saveDeviceIdentity(recovered)
+      when (mappedStatus) {
+        DeviceStatus.REVOKED -> SecurityResult.Failure(
+          SecurityError.DEVICE_REVOKED,
+          body.revokedReason ?: "This device has been revoked from the Admin Panel.",
+        )
+        else -> SecurityResult.Success(recovered, latencyMs = latency)
+      }
     } catch (e: Exception) {
       ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }

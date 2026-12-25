@@ -68,6 +68,7 @@ fun AppNavGraph(
   onToggleTheme: () -> Unit,
   onSelectTheme: (ThemePreference) -> Unit,
   onRegisterDevice: (String, String) -> Unit,
+  onCheckExistingRegistration: () -> Unit,
   onCheckApproval: () -> Unit,
   onCompleteBiometricSetup: (Boolean, Boolean) -> Unit,
   onRequestBiometric: (onSuccess: () -> Unit) -> Unit,
@@ -216,6 +217,7 @@ fun AppNavGraph(
               uiState = uiState,
               onBack = { navController.popBackStack() },
               onSubmit = onRegisterDevice,
+              onCheckExistingRegistration = onCheckExistingRegistration,
               onDismissBanner = onDismissBanner,
             )
           }

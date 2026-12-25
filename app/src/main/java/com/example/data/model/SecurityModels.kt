@@ -23,6 +23,7 @@ enum class ConnectionState(val displayLabel: String) {
 enum class SecurityError(val userMessage: String, val code: String) {
   INVALID_ACTIVATION_KEY("Invalid Activation Key", "ERR_INVALID_ACTIVATION_KEY"),
   EXPIRED_ACTIVATION_KEY("Expired Activation Key", "ERR_EXPIRED_ACTIVATION_KEY"),
+  ACTIVATION_KEY_ALREADY_USED("Activation Key Already Used", "ERR_ACTIVATION_KEY_ALREADY_USED"),
   DEVICE_REGISTRATION_FAILED("Device Registration Failed", "ERR_DEVICE_REGISTRATION_FAILED"),
   DEVICE_PENDING_APPROVAL("Device Pending Approval", "ERR_DEVICE_PENDING_APPROVAL"),
   DEVICE_REVOKED("Device Revoked", "ERR_DEVICE_REVOKED"),

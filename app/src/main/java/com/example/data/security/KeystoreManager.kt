@@ -76,7 +76,7 @@ class KeystoreManager(
         baseSpec.setIsStrongBoxBacked(true)
         generator.initialize(baseSpec.build())
         generator.generateKeyPair()
-      } catch (_: StrongBoxUnavailableException) {
+      } catch (_: Exception) {
         val fallbackSpec = KeyGenParameterSpec.Builder(
           IDENTITY_KEY_ALIAS,
           KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY,

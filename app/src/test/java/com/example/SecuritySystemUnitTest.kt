@@ -49,8 +49,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.squareup.moshi.JsonDataException
 import retrofit2.Response
 import java.io.IOException
+import java.net.ConnectException
 import java.util.concurrent.TimeUnit
 
 class SecuritySystemUnitTest {
@@ -501,7 +503,7 @@ class SecuritySystemUnitTest {
       response = Response.error<Any>(409, "{}".toResponseBody("application/json".toMediaType())),
       fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
     )
-    assertEquals(SecurityError.INVALID_ACTIVATION_KEY, usedKey409.error)
+    assertEquals(SecurityError.ACTIVATION_KEY_ALREADY_USED, usedKey409.error)
 
     val expiredKey410 = ApiErrorMapper.mapHttpFailure(
       response = Response.error<Any>(410, "{}".toResponseBody("application/json".toMediaType())),
@@ -621,6 +623,81 @@ class SecuritySystemUnitTest {
     assertEquals(SecurityError.INVALID_SESSION, (statusResult as SecurityResult.Failure).error)
     assertNull(storage.loadSessionToken())
     assertNotNull(storage.loadDeviceIdentity())
+  }
+
+  @Test
+  fun flexibleAdaptersParseEnvelopeIsoTimestampTokenAliasAndIntBoolean() {
+    val adapter = ApiClientFactory.moshi.adapter(DeviceRegisterResponse::class.java)
+    val json = """
+      {
+        "data": {
+          "status": "PENDING_APPROVAL",
+          "token": "tok-alias-99",
+          "session_expires_at": "2026-12-26T00:00:00Z",
+          "require_root_check": 1
+        }
+      }
+    """.trimIndent()
+    val parsed = adapter.fromJson(json)
+    assertNotNull(parsed)
+    assertEquals("", parsed?.deviceId)
+    assertEquals("PENDING_APPROVAL", parsed?.status)
+    assertEquals("tok-alias-99", parsed?.sessionToken)
+    assertNotNull(parsed?.sessionExpiresAtEpochMs)
+    assertTrue((parsed?.sessionExpiresAtEpochMs ?: 0L) > 1_700_000_000_000L)
+    assertTrue(parsed?.requireRootCheck == true)
+  }
+
+  @Test
+  fun flexibleAdaptersNormalizeEpochSecondsAndCamelCaseSecurityKey() {
+    val adapter = ApiClientFactory.moshi.adapter(SecurityKeyResponse::class.java)
+    val json = """
+      {
+        "keyId": "k-camel-1",
+        "securityKey": "RNV-SEC-1234-ABCD-5678",
+        "issuedAt": 1798192869,
+        "expiresAt": 1798193169,
+        "ttlSeconds": "300"
+      }
+    """.trimIndent()
+    val parsed = adapter.fromJson(json)
+    assertNotNull(parsed)
+    assertEquals("k-camel-1", parsed?.keyId)
+    assertEquals("RNV-SEC-1234-ABCD-5678", parsed?.securityKey)
+    assertEquals(1_798_192_869_000L, parsed?.issuedAtEpochMs)
+    assertEquals(1_798_193_169_000L, parsed?.expiresAtEpochMs)
+    assertEquals(300L, parsed?.ttlSeconds)
+  }
+
+  @Test
+  fun apiErrorMapperReportsSpecificJsonAndConnectExceptionCauses() {
+    val jsonError = ApiErrorMapper.mapException(JsonDataException("Expected string"))
+    assertEquals(SecurityError.BACKEND_CONNECTION_FAILED, jsonError.error)
+    assertTrue(jsonError.detail?.contains("JsonDataException") == true)
+
+    val connectError = ApiErrorMapper.mapException(ConnectException("failed"))
+    assertEquals(SecurityError.BACKEND_CONNECTION_FAILED, connectError.error)
+    assertTrue(connectError.detail?.contains("Could not connect") == true)
+  }
+
+  @Test
+  fun syncExistingRegistrationRecoversRegisteredDeviceFromStatusEndpoint() = runTest {
+    val api = FakeBackendApi().apply { deviceStatus = "PENDING_APPROVAL" }
+    val keys = InMemoryKeyIdentityProvider().apply { ensureIdentityExists() }
+    val storage = InMemorySecureStorage()
+    val repo = RealSecurityRepository(
+      keyIdentityProvider = keys,
+      secureStorage = storage,
+      apiServiceFactory = { api },
+      rootEvaluator = { RootCheckResult(false, emptyList(), api.nowMs) },
+      clock = { api.nowMs },
+    )
+    assertNull(storage.loadDeviceIdentity())
+
+    val recovered = repo.syncExistingRegistration()
+    assertTrue(recovered is SecurityResult.Success)
+    assertEquals(DeviceStatus.PENDING_APPROVAL, (recovered as SecurityResult.Success).data.status)
+    assertEquals(DeviceStatus.PENDING_APPROVAL, storage.loadDeviceIdentity()?.status)
   }
 
   private fun fakeChain(

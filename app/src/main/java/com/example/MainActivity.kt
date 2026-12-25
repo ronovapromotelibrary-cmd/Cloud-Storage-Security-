@@ -91,6 +91,7 @@ class MainActivity : FragmentActivity() {
           onToggleTheme = viewModel::cycleThemePreference,
           onSelectTheme = viewModel::updateThemePreference,
           onRegisterDevice = viewModel::registerDevice,
+          onCheckExistingRegistration = viewModel::verifyExistingRegistration,
           onCheckApproval = viewModel::checkApprovalAndActivate,
           onCompleteBiometricSetup = viewModel::completeBiometricSetup,
           onRequestBiometric = { onVerified ->

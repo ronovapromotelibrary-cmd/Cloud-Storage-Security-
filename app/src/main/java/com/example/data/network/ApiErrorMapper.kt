@@ -3,8 +3,12 @@ package com.example.data.network
 import com.example.data.model.ApiErrorResponse
 import com.example.data.model.SecurityError
 import com.example.data.model.SecurityResult
+import com.squareup.moshi.JsonDataException
+import com.squareup.moshi.JsonEncodingException
 import retrofit2.Response
+import java.io.EOFException
 import java.io.IOException
+import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import javax.net.ssl.SSLException
@@ -67,6 +71,16 @@ object ApiErrorMapper {
         (isRegistration && mentionsExpired && !mentionsSession)) ->
         SecurityError.EXPIRED_ACTIVATION_KEY
 
+      (isRegistration && (
+        combinedText.contains("already_used") ||
+          combinedText.contains("already used") ||
+          combinedText.contains("consumed") ||
+          combinedText.contains("already_registered") ||
+          combinedText.contains("already registered") ||
+          statusCode == 409
+        )) ->
+        SecurityError.ACTIVATION_KEY_ALREADY_USED
+
       (combinedText.contains("invalid_activation") ||
         combinedText.contains("activation_key") ||
         combinedText.contains("activation key") ||
@@ -110,7 +124,6 @@ object ApiErrorMapper {
       // HTTP 403 / 409 / 410 / 423 contextual handling
       statusCode == 403 && isRegistration -> SecurityError.INVALID_ACTIVATION_KEY
       statusCode == 403 -> SecurityError.DEVICE_REVOKED
-      statusCode == 409 && isRegistration -> SecurityError.INVALID_ACTIVATION_KEY
       statusCode == 409 -> SecurityError.SECURITY_KEY_ALREADY_USED
       statusCode == 410 && isRegistration -> SecurityError.EXPIRED_ACTIVATION_KEY
       statusCode == 410 -> SecurityError.SECURITY_KEY_EXPIRED
@@ -154,8 +167,8 @@ object ApiErrorMapper {
         "Server rejected registration (HTTP 401). Confirm the Activation Key is valid and /devices/register accepts activation-key auth without a prior session."
       mapped == SecurityError.EXPIRED_ACTIVATION_KEY ->
         "This activation key has expired (HTTP $statusCode). Generate a fresh key in the Admin Panel."
-      mapped == SecurityError.INVALID_ACTIVATION_KEY && statusCode == 409 ->
-        "Activation key was already used or this device is already registered (HTTP 409)."
+      mapped == SecurityError.ACTIVATION_KEY_ALREADY_USED ->
+        "This activation key has already been used (HTTP $statusCode). If this device just registered, tap Check If Already Registered; otherwise generate a new key in the Admin Panel."
       mapped == SecurityError.INVALID_SESSION ->
         "Device session token is invalid (HTTP $statusCode). Re-authentication is required."
       mapped == SecurityError.SESSION_EXPIRED ->
@@ -169,11 +182,15 @@ object ApiErrorMapper {
     fallback: SecurityError = SecurityError.BACKEND_CONNECTION_FAILED,
   ): SecurityResult.Failure {
     val detail = when (throwable) {
-      is UnknownHostException -> "Unable to resolve security host."
-      is SocketTimeoutException -> "Connection timed out waiting for security server."
+      is UnknownHostException -> "Unable to resolve security host (ronova.cyou). Check internet/DNS."
+      is SocketTimeoutException -> "Connection timed out waiting for security server. Please retry."
+      is ConnectException -> "Could not connect to security server. Verify HTTPS endpoint and retry."
       is SSLException -> "TLS certificate verification failed."
-      is IOException -> "Network unreachable. Verify HTTPS connection."
-      else -> "Unexpected communication error with security server."
+      is JsonDataException, is JsonEncodingException ->
+        "Server returned an unexpected JSON response format (${throwable.javaClass.simpleName})."
+      is EOFException -> "Server returned an empty or truncated response."
+      is IOException -> "Network unreachable. Verify HTTPS connection and retry."
+      else -> "Unexpected communication error (${throwable.javaClass.simpleName})."
     }
     return SecurityResult.Failure(fallback, detail)
   }

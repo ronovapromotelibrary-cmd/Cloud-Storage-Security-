@@ -25,6 +25,8 @@ interface SecurityRepository {
     deviceLabel: String,
   ): SecurityResult<DeviceIdentity>
 
+  suspend fun syncExistingRegistration(): SecurityResult<DeviceIdentity>
+
   suspend fun activateDevice(): SecurityResult<DeviceIdentity>
 
   suspend fun checkDeviceStatus(): SecurityResult<DeviceIdentity>

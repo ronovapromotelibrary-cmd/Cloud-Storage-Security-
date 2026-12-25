@@ -19,6 +19,7 @@ object ApiClientFactory {
 
   val moshi: Moshi by lazy {
     Moshi.Builder()
+      .let(FlexibleResponseAdapters::registerAll)
       .addLast(KotlinJsonAdapterFactory())
       .build()
   }

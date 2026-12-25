@@ -23,6 +23,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Https
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -33,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,10 +45,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
+import com.example.data.model.SecurityError
 import com.example.data.model.SecurityUiState
+import com.example.data.security.CryptoUtils
 import com.example.ui.components.KeyValueRow
 import com.example.ui.components.MonochromeCard
 import com.example.ui.components.PrimaryActionButton
+import com.example.ui.components.SecondaryActionButton
 import com.example.ui.components.SecurityFeedbackBanner
 import com.example.ui.components.SecurityTopBar
 import com.example.ui.theme.JetBrainsMonoFontFamily
@@ -55,6 +61,7 @@ fun RegistrationScreen(
   uiState: SecurityUiState,
   onBack: () -> Unit,
   onSubmit: (activationKey: String, deviceLabel: String) -> Unit,
+  onCheckExistingRegistration: () -> Unit,
   onDismissBanner: () -> Unit,
 ) {
   var activationKey by rememberSaveable { mutableStateOf("") }
@@ -63,6 +70,9 @@ fun RegistrationScreen(
       "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().ifBlank { "Android Admin Device" },
     )
   }
+  val normalizedKey = remember(activationKey) { CryptoUtils.normalizeActivationKey(activationKey) }
+  val isKeyFormatValid = remember(normalizedKey) { CryptoUtils.isValidActivationKeyFormat(normalizedKey) }
+  val showKeyFormatHint = activationKey.isNotBlank() && !isKeyFormatValid
 
   val brand = com.example.ui.theme.BrandTheme.colors
   Box(
@@ -98,6 +108,24 @@ fun RegistrationScreen(
           onDismiss = onDismissBanner,
         )
 
+        if (uiState.lastError == SecurityError.ACTIVATION_KEY_ALREADY_USED) {
+          SecondaryActionButton(
+            text = "Check If Already Registered",
+            icon = Icons.Rounded.Sync,
+            enabled = !uiState.isLoading,
+            onClick = onCheckExistingRegistration,
+            modifier = Modifier.testTag("check_existing_registration_button"),
+          )
+        } else if (uiState.lastError == SecurityError.BACKEND_CONNECTION_FAILED) {
+          SecondaryActionButton(
+            text = "Retry Registration",
+            icon = Icons.Rounded.Refresh,
+            enabled = isKeyFormatValid && !uiState.isLoading,
+            onClick = { onSubmit(normalizedKey, deviceLabel) },
+            modifier = Modifier.testTag("retry_registration_button"),
+          )
+        }
+
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
           Text(
             text = "Authorize This Device",
@@ -120,7 +148,7 @@ fun RegistrationScreen(
           Spacer(modifier = Modifier.height(10.dp))
           OutlinedTextField(
             value = activationKey,
-            onValueChange = { input -> activationKey = input.uppercase() },
+            onValueChange = { input -> activationKey = input.uppercase().take(48) },
             placeholder = {
               Text(
                 text = "RNV-ACT-XXXX-XXXX",
@@ -131,6 +159,16 @@ fun RegistrationScreen(
               Icon(imageVector = Icons.Outlined.Key, contentDescription = null)
             },
             singleLine = true,
+            isError = showKeyFormatHint,
+            supportingText = if (showKeyFormatHint) {
+              {
+                Text(
+                  text = "Enter the full single-use key (letters, numbers, and hyphens).",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = brand.error,
+                )
+              }
+            } else null,
             textStyle = MaterialTheme.typography.titleMedium.copy(
               fontFamily = JetBrainsMonoFontFamily,
               fontWeight = FontWeight.SemiBold,
@@ -174,8 +212,8 @@ fun RegistrationScreen(
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(
               onDone = {
-                if (activationKey.isNotBlank() && !uiState.isLoading) {
-                  onSubmit(activationKey, deviceLabel)
+                if (isKeyFormatValid && !uiState.isLoading) {
+                  onSubmit(normalizedKey, deviceLabel)
                 }
               },
             ),
@@ -248,8 +286,8 @@ fun RegistrationScreen(
         PrimaryActionButton(
           text = if (uiState.isLoading) "Registering..." else "Verify & Register Device",
           icon = Icons.Rounded.VerifiedUser,
-          enabled = activationKey.trim().length >= 8 && !uiState.isLoading,
-          onClick = { onSubmit(activationKey, deviceLabel) },
+          enabled = isKeyFormatValid && !uiState.isLoading,
+          onClick = { onSubmit(normalizedKey, deviceLabel) },
           modifier = Modifier.testTag("submit_registration_button"),
         )
 
