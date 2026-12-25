@@ -22,6 +22,7 @@ enum class ConnectionState(val displayLabel: String) {
 
 enum class SecurityError(val userMessage: String, val code: String) {
   INVALID_ACTIVATION_KEY("Invalid Activation Key", "ERR_INVALID_ACTIVATION_KEY"),
+  EXPIRED_ACTIVATION_KEY("Expired Activation Key", "ERR_EXPIRED_ACTIVATION_KEY"),
   DEVICE_REGISTRATION_FAILED("Device Registration Failed", "ERR_DEVICE_REGISTRATION_FAILED"),
   DEVICE_PENDING_APPROVAL("Device Pending Approval", "ERR_DEVICE_PENDING_APPROVAL"),
   DEVICE_REVOKED("Device Revoked", "ERR_DEVICE_REVOKED"),
@@ -30,6 +31,8 @@ enum class SecurityError(val userMessage: String, val code: String) {
   SECURITY_KEY_ALREADY_USED("Security Key Already Used", "ERR_SECURITY_KEY_ALREADY_USED"),
   BIOMETRIC_AUTH_FAILED("Biometric Authentication Failed", "ERR_BIOMETRIC_AUTH_FAILED"),
   SESSION_EXPIRED("Session Expired", "ERR_SESSION_EXPIRED"),
+  INVALID_SESSION("Invalid Session", "ERR_INVALID_SESSION"),
+  UNAUTHORIZED_REQUEST("Unauthorized Request", "ERR_UNAUTHORIZED_REQUEST"),
   INVALID_ENDPOINT_URL("Backend Connection Failed", "ERR_INVALID_HTTPS_URL"),
   INVALID_BROWSER_CHALLENGE("Invalid Authentication Request", "ERR_INVALID_CHALLENGE"),
   CHALLENGE_EXPIRED("Authentication Request Expired", "ERR_CHALLENGE_EXPIRED"),

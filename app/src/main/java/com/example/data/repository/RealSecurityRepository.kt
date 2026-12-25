@@ -170,6 +170,8 @@ class RealSecurityRepository(
       secureStorage.saveDeviceIdentity(identity)
       if (!body.sessionToken.isNullOrBlank()) {
         secureStorage.saveSessionToken(body.sessionToken)
+      } else {
+        secureStorage.saveSessionToken(null)
       }
       SecurityResult.Success(identity, latencyMs = latency)
     } catch (e: Exception) {
@@ -194,42 +196,44 @@ class RealSecurityRepository(
         )
       }
 
-    return@withContext try {
-      val response = api.activateDevice(
-        DeviceActivateRequest(
-          deviceId = current.deviceId,
-          challengeSignature = signature,
-          timestampEpochMs = timestamp,
-          biometricEnabled = settings.biometricEnabled,
-        ),
-      )
-      val latency = (clock() - timestamp).coerceAtLeast(1L)
-      if (!response.isSuccessful) {
-        return@withContext ApiErrorMapper.mapHttpFailure(
-          response,
-          fallback = SecurityError.DEVICE_PENDING_APPROVAL,
+    return@withContext executeWithSessionRetry(biometricVerified = false) {
+      try {
+        val response = api.activateDevice(
+          DeviceActivateRequest(
+            deviceId = current.deviceId,
+            challengeSignature = signature,
+            timestampEpochMs = timestamp,
+            biometricEnabled = settings.biometricEnabled,
+          ),
         )
+        val latency = (clock() - timestamp).coerceAtLeast(1L)
+        if (!response.isSuccessful) {
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
+            response,
+            fallback = SecurityError.DEVICE_PENDING_APPROVAL,
+          )
+        }
+        val body = response.body()
+          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.DEVICE_REGISTRATION_FAILED)
+        val mappedStatus = parseDeviceStatus(body.status)
+        if (!body.sessionToken.isNullOrBlank()) {
+          secureStorage.saveSessionToken(body.sessionToken)
+        }
+        val updated = current.copy(
+          status = mappedStatus,
+          sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
+          lastVerifiedAtEpochMs = body.verifiedAtEpochMs ?: clock(),
+          lastSyncAtEpochMs = clock(),
+        )
+        secureStorage.saveDeviceIdentity(updated)
+        when (mappedStatus) {
+          DeviceStatus.REVOKED -> SecurityResult.Failure(SecurityError.DEVICE_REVOKED)
+          DeviceStatus.PENDING_APPROVAL -> SecurityResult.Failure(SecurityError.DEVICE_PENDING_APPROVAL)
+          else -> SecurityResult.Success(updated, latencyMs = latency)
+        }
+      } catch (e: Exception) {
+        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
-      val body = response.body()
-        ?: return@withContext SecurityResult.Failure(SecurityError.DEVICE_REGISTRATION_FAILED)
-      val mappedStatus = parseDeviceStatus(body.status)
-      if (!body.sessionToken.isNullOrBlank()) {
-        secureStorage.saveSessionToken(body.sessionToken)
-      }
-      val updated = current.copy(
-        status = mappedStatus,
-        sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
-        lastVerifiedAtEpochMs = body.verifiedAtEpochMs ?: clock(),
-        lastSyncAtEpochMs = clock(),
-      )
-      secureStorage.saveDeviceIdentity(updated)
-      when (mappedStatus) {
-        DeviceStatus.REVOKED -> SecurityResult.Failure(SecurityError.DEVICE_REVOKED)
-        DeviceStatus.PENDING_APPROVAL -> SecurityResult.Failure(SecurityError.DEVICE_PENDING_APPROVAL)
-        else -> SecurityResult.Success(updated, latencyMs = latency)
-      }
-    } catch (e: Exception) {
-      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }
   }
 
@@ -241,32 +245,34 @@ class RealSecurityRepository(
     val api = (apiResult as SecurityResult.Success).data
     val startMs = clock()
 
-    return@withContext try {
-      val response = api.checkDeviceStatus(current.deviceId)
-      val latency = (clock() - startMs).coerceAtLeast(1L)
-      if (!response.isSuccessful) {
-        return@withContext ApiErrorMapper.mapHttpFailure(response)
-      }
-      val body = response.body()
-        ?: return@withContext SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
-      val mappedStatus = parseDeviceStatus(body.status)
-      val updated = current.copy(
-        status = mappedStatus,
-        lastVerifiedAtEpochMs = body.lastVerifiedAtEpochMs ?: current.lastVerifiedAtEpochMs,
-        sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
-        lastSyncAtEpochMs = clock(),
-        adminRootCheckRequired = body.requireRootCheck,
-      )
-      secureStorage.saveDeviceIdentity(updated)
-      when (mappedStatus) {
-        DeviceStatus.REVOKED -> SecurityResult.Failure(
-          SecurityError.DEVICE_REVOKED,
-          body.revokedReason ?: "This device has been revoked from the Admin Panel.",
+    return@withContext executeWithSessionRetry(biometricVerified = false) {
+      try {
+        val response = api.checkDeviceStatus(current.deviceId)
+        val latency = (clock() - startMs).coerceAtLeast(1L)
+        if (!response.isSuccessful) {
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(response)
+        }
+        val body = response.body()
+          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
+        val mappedStatus = parseDeviceStatus(body.status)
+        val updated = current.copy(
+          status = mappedStatus,
+          lastVerifiedAtEpochMs = body.lastVerifiedAtEpochMs ?: current.lastVerifiedAtEpochMs,
+          sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
+          lastSyncAtEpochMs = clock(),
+          adminRootCheckRequired = body.requireRootCheck,
         )
-        else -> SecurityResult.Success(updated, latencyMs = latency)
+        secureStorage.saveDeviceIdentity(updated)
+        when (mappedStatus) {
+          DeviceStatus.REVOKED -> SecurityResult.Failure(
+            SecurityError.DEVICE_REVOKED,
+            body.revokedReason ?: "This device has been revoked from the Admin Panel.",
+          )
+          else -> SecurityResult.Success(updated, latencyMs = latency)
+        }
+      } catch (e: Exception) {
+        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
-    } catch (e: Exception) {
-      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }
   }
 
@@ -278,26 +284,28 @@ class RealSecurityRepository(
     val api = (apiResult as SecurityResult.Success).data
     val startMs = clock()
 
-    return@withContext try {
-      val response = api.checkDeviceRevocation(current.deviceId)
-      val latency = (clock() - startMs).coerceAtLeast(1L)
-      if (!response.isSuccessful) {
-        return@withContext ApiErrorMapper.mapHttpFailure(response)
+    return@withContext executeWithSessionRetry(biometricVerified = false) {
+      try {
+        val response = api.checkDeviceRevocation(current.deviceId)
+        val latency = (clock() - startMs).coerceAtLeast(1L)
+        if (!response.isSuccessful) {
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(response)
+        }
+        val body = response.body()
+          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
+        if (body.revoked) {
+          secureStorage.saveDeviceIdentity(current.copy(status = DeviceStatus.REVOKED, lastSyncAtEpochMs = clock()))
+          secureStorage.saveCurrentKey(null)
+          SecurityResult.Failure(
+            SecurityError.DEVICE_REVOKED,
+            body.reason ?: "Device access was revoked by the administrator.",
+          )
+        } else {
+          SecurityResult.Success(false, latencyMs = latency)
+        }
+      } catch (e: Exception) {
+        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
-      val body = response.body()
-        ?: return@withContext SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
-      if (body.revoked) {
-        secureStorage.saveDeviceIdentity(current.copy(status = DeviceStatus.REVOKED, lastSyncAtEpochMs = clock()))
-        secureStorage.saveCurrentKey(null)
-        SecurityResult.Failure(
-          SecurityError.DEVICE_REVOKED,
-          body.reason ?: "Device access was revoked by the administrator.",
-        )
-      } else {
-        SecurityResult.Success(false, latencyMs = latency)
-      }
-    } catch (e: Exception) {
-      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }
   }
 
@@ -324,28 +332,30 @@ class RealSecurityRepository(
     }
 
     val startMs = clock()
-    return@withContext try {
-      val response = api.issueSecurityKey(
-        SecurityKeyIssueRequest(
-          deviceId = current.deviceId,
-          nonce = UUID.randomUUID().toString(),
-          timestampEpochMs = startMs,
-          biometricVerified = biometricVerified,
-          rootDetected = rootDetected,
-        ),
-      )
-      val latency = (clock() - startMs).coerceAtLeast(1L)
-      if (!response.isSuccessful) {
-        return@withContext ApiErrorMapper.mapHttpFailure(
-          response,
-          fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+    return@withContext executeWithSessionRetry(biometricVerified = biometricVerified) {
+      try {
+        val response = api.issueSecurityKey(
+          SecurityKeyIssueRequest(
+            deviceId = current.deviceId,
+            nonce = UUID.randomUUID().toString(),
+            timestampEpochMs = startMs,
+            biometricVerified = biometricVerified,
+            rootDetected = rootDetected,
+          ),
         )
+        val latency = (clock() - startMs).coerceAtLeast(1L)
+        if (!response.isSuccessful) {
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
+            response,
+            fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+          )
+        }
+        val body = response.body()
+          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
+        validateAndPersistKeyResponse(body, current, latency)
+      } catch (e: Exception) {
+        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
-      val body = response.body()
-        ?: return@withContext SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
-      validateAndPersistKeyResponse(body, current, latency)
-    } catch (e: Exception) {
-      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }
   }
 
@@ -365,29 +375,31 @@ class RealSecurityRepository(
     val api = (apiResult as SecurityResult.Success).data
     val startMs = clock()
 
-    return@withContext try {
-      val response = api.renewSecurityKey(
-        SecurityKeyRenewRequest(
-          deviceId = current.deviceId,
-          previousKeyId = previous?.keyId,
-          previousKeyHash = previous?.keyHashSha256,
-          nonce = UUID.randomUUID().toString(),
-          timestampEpochMs = startMs,
-          biometricVerified = biometricVerified,
-        ),
-      )
-      val latency = (clock() - startMs).coerceAtLeast(1L)
-      if (!response.isSuccessful) {
-        return@withContext ApiErrorMapper.mapHttpFailure(
-          response,
-          fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+    return@withContext executeWithSessionRetry(biometricVerified = biometricVerified) {
+      try {
+        val response = api.renewSecurityKey(
+          SecurityKeyRenewRequest(
+            deviceId = current.deviceId,
+            previousKeyId = previous?.keyId,
+            previousKeyHash = previous?.keyHashSha256,
+            nonce = UUID.randomUUID().toString(),
+            timestampEpochMs = startMs,
+            biometricVerified = biometricVerified,
+          ),
         )
+        val latency = (clock() - startMs).coerceAtLeast(1L)
+        if (!response.isSuccessful) {
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
+            response,
+            fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+          )
+        }
+        val body = response.body()
+          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
+        validateAndPersistKeyResponse(body, current, latency)
+      } catch (e: Exception) {
+        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
-      val body = response.body()
-        ?: return@withContext SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
-      validateAndPersistKeyResponse(body, current, latency)
-    } catch (e: Exception) {
-      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }
   }
 
@@ -451,33 +463,35 @@ class RealSecurityRepository(
     val api = (apiResult as SecurityResult.Success).data
     val startMs = clock()
 
-    return@withContext try {
-      val response = api.renewDevice(
-        DeviceRenewRequest(
-          deviceId = current.deviceId,
-          publicKeyFingerprint = current.publicKeyFingerprint,
-          timestampEpochMs = startMs,
-        ),
-      )
-      val latency = (clock() - startMs).coerceAtLeast(1L)
-      if (!response.isSuccessful) {
-        return@withContext ApiErrorMapper.mapHttpFailure(response)
+    return@withContext executeWithSessionRetry(biometricVerified = false) {
+      try {
+        val response = api.renewDevice(
+          DeviceRenewRequest(
+            deviceId = current.deviceId,
+            publicKeyFingerprint = current.publicKeyFingerprint,
+            timestampEpochMs = startMs,
+          ),
+        )
+        val latency = (clock() - startMs).coerceAtLeast(1L)
+        if (!response.isSuccessful) {
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(response)
+        }
+        val body = response.body()
+          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
+        if (!body.sessionToken.isNullOrBlank()) {
+          secureStorage.saveSessionToken(body.sessionToken)
+        }
+        val updated = current.copy(
+          status = parseDeviceStatus(body.status),
+          sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
+          lastVerifiedAtEpochMs = body.verifiedAtEpochMs ?: clock(),
+          lastSyncAtEpochMs = clock(),
+        )
+        secureStorage.saveDeviceIdentity(updated)
+        SecurityResult.Success(updated, latencyMs = latency)
+      } catch (e: Exception) {
+        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
-      val body = response.body()
-        ?: return@withContext SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
-      if (!body.sessionToken.isNullOrBlank()) {
-        secureStorage.saveSessionToken(body.sessionToken)
-      }
-      val updated = current.copy(
-        status = parseDeviceStatus(body.status),
-        sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
-        lastVerifiedAtEpochMs = body.verifiedAtEpochMs ?: clock(),
-        lastSyncAtEpochMs = clock(),
-      )
-      secureStorage.saveDeviceIdentity(updated)
-      SecurityResult.Success(updated, latencyMs = latency)
-    } catch (e: Exception) {
-      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }
   }
 
@@ -512,44 +526,46 @@ class RealSecurityRepository(
       val api = (apiResult as SecurityResult.Success).data
       val startMs = clock()
 
-      return@withContext try {
-        val response = api.fetchPendingBrowserChallenge(current.deviceId)
-        val latency = (clock() - startMs).coerceAtLeast(1L)
-        if (!response.isSuccessful) {
-          return@withContext ApiErrorMapper.mapHttpFailure(response)
-        }
-        val body = response.body()
-        if (body == null || !body.hasPending || body.challengeId.isNullOrBlank() || body.nonce.isNullOrBlank()) {
-          return@withContext SecurityResult.Success(null, latencyMs = latency)
-        }
-        val origin = body.origin ?: "https://ronova.cyou"
-        val issuedAt = body.issuedAtEpochMs ?: startMs
-        val expiresAt = body.expiresAtEpochMs ?: (issuedAt + 180_000L)
-        val challenge = BrowserAuthChallenge(
-          challengeId = body.challengeId,
-          nonce = body.nonce,
-          origin = origin,
-          browserLabel = body.browserLabel ?: "Admin Web Browser",
-          issuedAtEpochMs = issuedAt,
-          expiresAtEpochMs = expiresAt,
-          source = ChallengeSource.BACKEND_POLL,
-        )
-        val replayKey = CryptoUtils.sha256Hex("${challenge.challengeId}:${challenge.nonce}")
-        if (secureStorage.isChallengeNonceUsed(replayKey)) {
-          return@withContext SecurityResult.Failure(
-            SecurityError.CHALLENGE_ALREADY_USED,
-            "This browser login challenge was already consumed.",
+      return@withContext executeWithSessionRetry(biometricVerified = false) {
+        try {
+          val response = api.fetchPendingBrowserChallenge(current.deviceId)
+          val latency = (clock() - startMs).coerceAtLeast(1L)
+          if (!response.isSuccessful) {
+            return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(response)
+          }
+          val body = response.body()
+          if (body == null || !body.hasPending || body.challengeId.isNullOrBlank() || body.nonce.isNullOrBlank()) {
+            return@executeWithSessionRetry SecurityResult.Success(null, latencyMs = latency)
+          }
+          val origin = body.origin ?: "https://ronova.cyou"
+          val issuedAt = body.issuedAtEpochMs ?: startMs
+          val expiresAt = body.expiresAtEpochMs ?: (issuedAt + 180_000L)
+          val challenge = BrowserAuthChallenge(
+            challengeId = body.challengeId,
+            nonce = body.nonce,
+            origin = origin,
+            browserLabel = body.browserLabel ?: "Admin Web Browser",
+            issuedAtEpochMs = issuedAt,
+            expiresAtEpochMs = expiresAt,
+            source = ChallengeSource.BACKEND_POLL,
           )
+          val replayKey = CryptoUtils.sha256Hex("${challenge.challengeId}:${challenge.nonce}")
+          if (secureStorage.isChallengeNonceUsed(replayKey)) {
+            return@executeWithSessionRetry SecurityResult.Failure(
+              SecurityError.CHALLENGE_ALREADY_USED,
+              "This browser login challenge was already consumed.",
+            )
+          }
+          if (challenge.isExpired(clock())) {
+            return@executeWithSessionRetry SecurityResult.Failure(
+              SecurityError.CHALLENGE_EXPIRED,
+              "Request a fresh login challenge from the Admin Panel.",
+            )
+          }
+          SecurityResult.Success(challenge, latencyMs = latency)
+        } catch (e: Exception) {
+          ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
         }
-        if (challenge.isExpired(clock())) {
-          return@withContext SecurityResult.Failure(
-            SecurityError.CHALLENGE_EXPIRED,
-            "Request a fresh login challenge from the Admin Panel.",
-          )
-        }
-        SecurityResult.Success(challenge, latencyMs = latency)
-      } catch (e: Exception) {
-        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
     }
 
@@ -595,55 +611,57 @@ class RealSecurityRepository(
         )
       }
 
-    return@withContext try {
-      val response = api.verifyBrowserAuth(
-        BrowserAuthVerifyRequest(
-          challengeId = challenge.challengeId,
-          nonce = challenge.nonce,
-          deviceId = current.deviceId,
-          origin = challenge.origin,
-          timestampEpochMs = now,
-          signature = signature,
-          signatureAlg = "SHA256withECDSA",
-          biometricVerified = biometricVerified,
-        ),
-      )
-      val latency = (clock() - now).coerceAtLeast(1L)
-      if (!response.isSuccessful) {
-        return@withContext ApiErrorMapper.mapHttpFailure(
-          response,
-          fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+    return@withContext executeWithSessionRetry(biometricVerified = biometricVerified) {
+      try {
+        val response = api.verifyBrowserAuth(
+          BrowserAuthVerifyRequest(
+            challengeId = challenge.challengeId,
+            nonce = challenge.nonce,
+            deviceId = current.deviceId,
+            origin = challenge.origin,
+            timestampEpochMs = now,
+            signature = signature,
+            signatureAlg = "SHA256withECDSA",
+            biometricVerified = biometricVerified,
+          ),
         )
-      }
-      val body = response.body()
-        ?: return@withContext SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
-      if (!body.approved) {
-        return@withContext SecurityResult.Failure(
-          SecurityError.INVALID_BROWSER_CHALLENGE,
-          body.message ?: "Backend rejected the browser login signature.",
+        val latency = (clock() - now).coerceAtLeast(1L)
+        if (!response.isSuccessful) {
+          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
+            response,
+            fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+          )
+        }
+        val body = response.body()
+          ?: return@executeWithSessionRetry SecurityResult.Failure(SecurityError.BACKEND_CONNECTION_FAILED)
+        if (!body.approved) {
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.INVALID_BROWSER_CHALLENGE,
+            body.message ?: "Backend rejected the browser login signature.",
+          )
+        }
+        // Record consumed challenge hash to prevent local replay attacks.
+        secureStorage.markChallengeNonceUsed(replayKey)
+        val verifiedAt = body.verifiedAtEpochMs ?: clock()
+        secureStorage.saveDeviceIdentity(
+          current.copy(
+            lastVerifiedAtEpochMs = verifiedAt,
+            lastSyncAtEpochMs = clock(),
+          ),
         )
+        SecurityResult.Success(
+          BrowserAuthApproval(
+            challengeId = challenge.challengeId,
+            browserLabel = body.browserLabel ?: challenge.browserLabel,
+            origin = challenge.origin,
+            sessionId = body.sessionId,
+            approvedAtEpochMs = verifiedAt,
+          ),
+          latencyMs = latency,
+        )
+      } catch (e: Exception) {
+        ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
       }
-      // Record consumed challenge hash to prevent local replay attacks.
-      secureStorage.markChallengeNonceUsed(replayKey)
-      val verifiedAt = body.verifiedAtEpochMs ?: clock()
-      secureStorage.saveDeviceIdentity(
-        current.copy(
-          lastVerifiedAtEpochMs = verifiedAt,
-          lastSyncAtEpochMs = clock(),
-        ),
-      )
-      SecurityResult.Success(
-        BrowserAuthApproval(
-          challengeId = challenge.challengeId,
-          browserLabel = body.browserLabel ?: challenge.browserLabel,
-          origin = challenge.origin,
-          sessionId = body.sessionId,
-          approvedAtEpochMs = verifiedAt,
-        ),
-        latencyMs = latency,
-      )
-    } catch (e: Exception) {
-      ApiErrorMapper.mapException(e, SecurityError.BACKEND_CONNECTION_FAILED)
     }
   }
 
@@ -699,6 +717,39 @@ class RealSecurityRepository(
     )
     secureStorage.saveDeviceIdentity(updatedIdentity)
     return SecurityResult.Success(record, latencyMs = latencyMs)
+  }
+
+  private suspend fun <T> executeWithSessionRetry(
+    biometricVerified: Boolean,
+    action: suspend () -> SecurityResult<T>,
+  ): SecurityResult<T> {
+    val firstAttempt = action()
+    if (firstAttempt !is SecurityResult.Failure) return firstAttempt
+
+    val isSessionFailure = firstAttempt.error == SecurityError.SESSION_EXPIRED ||
+      firstAttempt.error == SecurityError.INVALID_SESSION
+    if (!isSessionFailure) return firstAttempt
+
+    val storedIdentity = secureStorage.loadDeviceIdentity() ?: return firstAttempt
+    if (storedIdentity.status == DeviceStatus.REVOKED) {
+      return SecurityResult.Failure(SecurityError.DEVICE_REVOKED)
+    }
+
+    // Attempt one signed hardware re-authentication to renew the device session token.
+    return when (val reauth = authenticateDevice(biometricVerified = biometricVerified)) {
+      is SecurityResult.Success -> action()
+      is SecurityResult.Failure -> {
+        if (
+          reauth.error == SecurityError.SESSION_EXPIRED ||
+          reauth.error == SecurityError.INVALID_SESSION ||
+          reauth.error == SecurityError.UNAUTHORIZED_REQUEST
+        ) {
+          // Clear only the stale session token; keep persistent Keystore device identity intact.
+          secureStorage.saveSessionToken(null)
+        }
+        if (reauth.error == SecurityError.DEVICE_REVOKED) reauth else firstAttempt
+      }
+    }
   }
 
   private fun parseDeviceStatus(raw: String): DeviceStatus {

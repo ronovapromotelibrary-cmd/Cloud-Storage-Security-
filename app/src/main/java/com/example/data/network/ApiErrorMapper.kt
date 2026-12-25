@@ -15,49 +15,153 @@ object ApiErrorMapper {
     ApiClientFactory.moshi.adapter(ApiErrorResponse::class.java)
   }
 
+  private val htmlTagRegex = Regex("<[^>]+>")
+  private val whitespaceRegex = Regex("\\s+")
+
   fun <T> mapHttpFailure(
     response: Response<T>,
     fallback: SecurityError = SecurityError.BACKEND_CONNECTION_FAILED,
   ): SecurityResult.Failure {
+    val statusCode = response.code()
+    val isRegistration = fallback == SecurityError.DEVICE_REGISTRATION_FAILED
     val rawErrorBody = runCatching { response.errorBody()?.string() }.getOrNull()
     val parsed = rawErrorBody?.let { runCatching { errorAdapter.fromJson(it) }.getOrNull() }
-    val combinedCode = "${parsed?.code.orEmpty()} ${parsed?.error.orEmpty()} ${parsed?.message.orEmpty()}"
-      .lowercase()
+    val combinedText = buildString {
+      if (parsed != null) {
+        append(parsed.code.orEmpty()).append(' ')
+        append(parsed.error.orEmpty()).append(' ')
+        append(parsed.message.orEmpty())
+      } else if (!rawErrorBody.isNullOrBlank()) {
+        append(rawErrorBody.replace(htmlTagRegex, " ").take(240))
+      }
+    }.lowercase()
+
+    val mentionsActivationOrKey =
+      combinedText.contains("activation") ||
+        combinedText.contains("invite") ||
+        combinedText.contains("enrollment")
+    val mentionsExpired = combinedText.contains("expired") || combinedText.contains("expiry")
+    val mentionsInvalid =
+      combinedText.contains("invalid") ||
+        combinedText.contains("incorrect") ||
+        combinedText.contains("wrong") ||
+        combinedText.contains("not found") ||
+        combinedText.contains("not_found") ||
+        combinedText.contains("already_used") ||
+        combinedText.contains("already used") ||
+        combinedText.contains("consumed") ||
+        combinedText.contains("mismatch")
+    val mentionsSession =
+      combinedText.contains("session") ||
+        combinedText.contains("token") ||
+        combinedText.contains("jwt") ||
+        combinedText.contains("bearer")
 
     val mapped = when {
-      combinedCode.contains("revoked") -> SecurityError.DEVICE_REVOKED
-      combinedCode.contains("pending") -> SecurityError.DEVICE_PENDING_APPROVAL
-      combinedCode.contains("invalid_activation") || combinedCode.contains("activation key") ->
+      combinedText.contains("revoked") -> SecurityError.DEVICE_REVOKED
+      combinedText.contains("pending") -> SecurityError.DEVICE_PENDING_APPROVAL
+
+      // Activation key checks (especially important during Step 1 registration)
+      (combinedText.contains("expired_activation") ||
+        (mentionsActivationOrKey && mentionsExpired) ||
+        (isRegistration && mentionsExpired && !mentionsSession)) ->
+        SecurityError.EXPIRED_ACTIVATION_KEY
+
+      (combinedText.contains("invalid_activation") ||
+        combinedText.contains("activation_key") ||
+        combinedText.contains("activation key") ||
+        (isRegistration && mentionsInvalid && !mentionsSession)) ->
         SecurityError.INVALID_ACTIVATION_KEY
-      combinedCode.contains("replay") || combinedCode.contains("challenge_used") ->
+
+      // Browser challenge errors
+      combinedText.contains("replay") || combinedText.contains("challenge_used") ->
         SecurityError.CHALLENGE_ALREADY_USED
-      combinedCode.contains("challenge_expired") ->
+      combinedText.contains("challenge_expired") ->
         SecurityError.CHALLENGE_EXPIRED
-      combinedCode.contains("invalid_challenge") ->
+      combinedText.contains("invalid_challenge") ->
         SecurityError.INVALID_BROWSER_CHALLENGE
-      combinedCode.contains("already_used") || combinedCode.contains("reused") ->
+
+      // One-time security key errors
+      !isRegistration && (combinedText.contains("already_used") || combinedText.contains("reused")) ->
         SecurityError.SECURITY_KEY_ALREADY_USED
-      combinedCode.contains("key_expired") || combinedCode.contains("expired key") ->
+      !isRegistration && (combinedText.contains("key_expired") || combinedText.contains("expired key")) ->
         SecurityError.SECURITY_KEY_EXPIRED
-      combinedCode.contains("session_expired") || combinedCode.contains("token expired") ->
+
+      // Session & auth errors
+      combinedText.contains("session_expired") ||
+        combinedText.contains("session expired") ||
+        combinedText.contains("token_expired") ||
+        combinedText.contains("token expired") ->
         SecurityError.SESSION_EXPIRED
-      response.code() == 401 -> SecurityError.SESSION_EXPIRED
-      response.code() == 403 && fallback == SecurityError.DEVICE_REGISTRATION_FAILED ->
-        SecurityError.INVALID_ACTIVATION_KEY
-      response.code() == 403 -> SecurityError.DEVICE_REVOKED
-      response.code() == 409 -> SecurityError.SECURITY_KEY_ALREADY_USED
-      response.code() == 410 -> SecurityError.SECURITY_KEY_EXPIRED
-      response.code() == 423 -> SecurityError.DEVICE_PENDING_APPROVAL
-      response.code() in 400..499 && fallback == SecurityError.DEVICE_REGISTRATION_FAILED ->
-        SecurityError.DEVICE_REGISTRATION_FAILED
+
+      combinedText.contains("invalid_session") ||
+        combinedText.contains("invalid session") ||
+        combinedText.contains("invalid_token") ||
+        combinedText.contains("invalid token") ||
+        combinedText.contains("invalid_jwt") ->
+        SecurityError.INVALID_SESSION
+
+      // HTTP 401 contextual handling: registration has no prior session yet.
+      statusCode == 401 && isRegistration -> SecurityError.UNAUTHORIZED_REQUEST
+      statusCode == 401 && combinedText.contains("unauthorized") && !mentionsSession ->
+        SecurityError.UNAUTHORIZED_REQUEST
+      statusCode == 401 -> SecurityError.SESSION_EXPIRED
+
+      // HTTP 403 / 409 / 410 / 423 contextual handling
+      statusCode == 403 && isRegistration -> SecurityError.INVALID_ACTIVATION_KEY
+      statusCode == 403 -> SecurityError.DEVICE_REVOKED
+      statusCode == 409 && isRegistration -> SecurityError.INVALID_ACTIVATION_KEY
+      statusCode == 409 -> SecurityError.SECURITY_KEY_ALREADY_USED
+      statusCode == 410 && isRegistration -> SecurityError.EXPIRED_ACTIVATION_KEY
+      statusCode == 410 -> SecurityError.SECURITY_KEY_EXPIRED
+      statusCode == 423 -> SecurityError.DEVICE_PENDING_APPROVAL
+      statusCode in 400..499 && isRegistration -> SecurityError.DEVICE_REGISTRATION_FAILED
       else -> fallback
     }
 
-    val safeDetail = parsed?.message
-      ?.takeIf { it.isNotBlank() && it.length <= 160 }
-      ?: "Server responded with HTTP ${response.code()}."
-
+    val safeDetail = buildSafeDetail(parsed, rawErrorBody, statusCode, mapped, isRegistration)
     return SecurityResult.Failure(mapped, safeDetail)
+  }
+
+  private fun buildSafeDetail(
+    parsed: ApiErrorResponse?,
+    rawErrorBody: String?,
+    statusCode: Int,
+    mapped: SecurityError,
+    isRegistration: Boolean,
+  ): String {
+    val jsonMessage = parsed?.message
+      ?.trim()
+      ?.takeIf { it.isNotBlank() && it.length <= 160 }
+    if (jsonMessage != null) return jsonMessage
+
+    val jsonError = parsed?.error
+      ?.trim()
+      ?.takeIf { it.isNotBlank() && it.length <= 120 && !it.equals("error", ignoreCase = true) }
+    if (jsonError != null) return "$jsonError (HTTP $statusCode)."
+
+    val looksLikeHtml = rawErrorBody?.contains("<html", ignoreCase = true) == true ||
+      rawErrorBody?.contains("<!doctype", ignoreCase = true) == true
+    if (!looksLikeHtml && !rawErrorBody.isNullOrBlank()) {
+      val cleaned = rawErrorBody.replace(htmlTagRegex, " ").replace(whitespaceRegex, " ").trim()
+      if (cleaned.isNotEmpty() && cleaned.length <= 140 && !cleaned.startsWith("{")) {
+        return "$cleaned (HTTP $statusCode)."
+      }
+    }
+
+    return when {
+      statusCode == 401 && isRegistration && mapped == SecurityError.UNAUTHORIZED_REQUEST ->
+        "Server rejected registration (HTTP 401). Confirm the Activation Key is valid and /devices/register accepts activation-key auth without a prior session."
+      mapped == SecurityError.EXPIRED_ACTIVATION_KEY ->
+        "This activation key has expired (HTTP $statusCode). Generate a fresh key in the Admin Panel."
+      mapped == SecurityError.INVALID_ACTIVATION_KEY && statusCode == 409 ->
+        "Activation key was already used or this device is already registered (HTTP 409)."
+      mapped == SecurityError.INVALID_SESSION ->
+        "Device session token is invalid (HTTP $statusCode). Re-authentication is required."
+      mapped == SecurityError.SESSION_EXPIRED ->
+        "Device session expired (HTTP $statusCode). Re-authenticate to continue."
+      else -> "Server responded with HTTP $statusCode."
+    }
   }
 
   fun mapException(

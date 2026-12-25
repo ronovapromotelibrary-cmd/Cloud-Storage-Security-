@@ -50,9 +50,15 @@ class RequestSigningInterceptor(
       }
     }
 
-    val token = sessionTokenProvider()
-    if (!token.isNullOrBlank()) {
-      builder.header("Authorization", "Bearer $token")
+    val encodedPath = original.url.encodedPath
+    val isRegistrationEndpoint = encodedPath.endsWith("/devices/register") ||
+      encodedPath.equals("/devices/register", ignoreCase = true)
+
+    if (!isRegistrationEndpoint) {
+      val token = sessionTokenProvider()
+      if (!token.isNullOrBlank()) {
+        builder.header("Authorization", "Bearer $token")
+      }
     }
 
     return chain.proceed(builder.build())

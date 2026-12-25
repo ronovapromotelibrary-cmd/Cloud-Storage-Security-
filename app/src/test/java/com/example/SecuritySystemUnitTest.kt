@@ -26,6 +26,8 @@ import com.example.data.model.SecurityKeyRenewRequest
 import com.example.data.model.SecurityKeyResponse
 import com.example.data.model.SecurityResult
 import com.example.data.network.ApiClientFactory
+import com.example.data.network.ApiErrorMapper
+import com.example.data.network.RequestSigningInterceptor
 import com.example.data.network.SecurityApiService
 import com.example.data.repository.RealSecurityRepository
 import com.example.data.security.BrowserChallengeParser
@@ -36,7 +38,10 @@ import com.example.data.security.SecureStorage
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -46,6 +51,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import retrofit2.Response
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class SecuritySystemUnitTest {
 
@@ -435,5 +441,212 @@ class SecuritySystemUnitTest {
       clock = { api.nowMs },
     )
     assertEquals(DeviceStatus.ACTIVE, restartedRepo.loadStoredIdentity()?.status)
+  }
+
+  @Test
+  fun interceptorOmitsStaleBearerTokenOnRegisterButKeepsItOnAuthenticatedRoutes() {
+    val keys = InMemoryKeyIdentityProvider().apply { ensureIdentityExists() }
+    val interceptor = RequestSigningInterceptor(
+      keyIdentityProvider = keys,
+      sessionTokenProvider = { "stale-old-token" },
+    )
+
+    var capturedRegister: Request? = null
+    val registerChain = fakeChain(
+      Request.Builder().url("https://ronova.cyou/api/v1/security/devices/register").build(),
+    ) { req -> capturedRegister = req }
+    interceptor.intercept(registerChain)
+    assertNull(capturedRegister?.header("Authorization"))
+    assertNotNull(capturedRegister?.header("X-Device-Id"))
+    assertNotNull(capturedRegister?.header("X-Signature"))
+    assertEquals("SHA256withECDSA", capturedRegister?.header("X-Signature-Alg"))
+
+    var capturedStatus: Request? = null
+    val statusChain = fakeChain(
+      Request.Builder().url("https://ronova.cyou/api/v1/security/devices/RNV-DEV-1/status").build(),
+    ) { req -> capturedStatus = req }
+    interceptor.intercept(statusChain)
+    assertEquals("Bearer stale-old-token", capturedStatus?.header("Authorization"))
+  }
+
+  @Test
+  fun apiErrorMapperDistinguishes401RegistrationAndSessionErrors() {
+    val generic401Register = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(401, "".toResponseBody("text/plain".toMediaType())),
+      fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
+    )
+    assertEquals(SecurityError.UNAUTHORIZED_REQUEST, generic401Register.error)
+
+    val expiredKey401 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        401,
+        """{"code":"expired_activation_key","message":"Activation key has expired"}"""
+          .toResponseBody("application/json".toMediaType()),
+      ),
+      fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
+    )
+    assertEquals(SecurityError.EXPIRED_ACTIVATION_KEY, expiredKey401.error)
+
+    val invalidKey401 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        401,
+        """{"code":"invalid_activation_key","message":"Activation key invalid"}"""
+          .toResponseBody("application/json".toMediaType()),
+      ),
+      fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
+    )
+    assertEquals(SecurityError.INVALID_ACTIVATION_KEY, invalidKey401.error)
+
+    val usedKey409 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(409, "{}".toResponseBody("application/json".toMediaType())),
+      fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
+    )
+    assertEquals(SecurityError.INVALID_ACTIVATION_KEY, usedKey409.error)
+
+    val expiredKey410 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(410, "{}".toResponseBody("application/json".toMediaType())),
+      fallback = SecurityError.DEVICE_REGISTRATION_FAILED,
+    )
+    assertEquals(SecurityError.EXPIRED_ACTIVATION_KEY, expiredKey410.error)
+
+    val invalidSession401 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        401,
+        """{"code":"invalid_session","message":"Session token invalid"}"""
+          .toResponseBody("application/json".toMediaType()),
+      ),
+      fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+    )
+    assertEquals(SecurityError.INVALID_SESSION, invalidSession401.error)
+
+    val expiredSession401 = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        401,
+        """{"code":"session_expired","message":"Session expired"}"""
+          .toResponseBody("application/json".toMediaType()),
+      ),
+      fallback = SecurityError.BACKEND_CONNECTION_FAILED,
+    )
+    assertEquals(SecurityError.SESSION_EXPIRED, expiredSession401.error)
+  }
+
+  @Test
+  fun authenticatedCallRenewsSessionOnceOnHttp401AndRetries() = runTest {
+    var issueAttempts = 0
+    var authAttempts = 0
+    val base = FakeBackendApi().apply {
+      registerStatus = "ACTIVE"
+      deviceStatus = "ACTIVE"
+    }
+    val api = object : SecurityApiService by base {
+      override suspend fun issueSecurityKey(request: SecurityKeyIssueRequest): Response<SecurityKeyResponse> {
+        issueAttempts++
+        return if (issueAttempts == 1) {
+          Response.error(
+            401,
+            """{"code":"session_expired","message":"Session expired"}"""
+              .toResponseBody("application/json".toMediaType()),
+          )
+        } else {
+          base.issueSecurityKey(request)
+        }
+      }
+
+      override suspend fun authenticateDevice(request: DeviceAuthenticateRequest): Response<DeviceAuthenticateResponse> {
+        authAttempts++
+        return Response.success(
+          DeviceAuthenticateResponse(
+            authenticated = true,
+            status = "ACTIVE",
+            sessionToken = "tok-refreshed-2",
+            verifiedAtEpochMs = base.nowMs,
+          ),
+        )
+      }
+    }
+
+    val storage = InMemorySecureStorage()
+    val repo = RealSecurityRepository(
+      keyIdentityProvider = InMemoryKeyIdentityProvider(),
+      secureStorage = storage,
+      apiServiceFactory = { api },
+      rootEvaluator = { RootCheckResult(false, emptyList(), base.nowMs) },
+      clock = { base.nowMs },
+    )
+    repo.registerDevice("ACT-D695-9K2P-H246", "realme RMX2103")
+    val result = repo.issueSecurityKey(biometricVerified = true)
+    assertTrue(result is SecurityResult.Success)
+    assertEquals(1, authAttempts)
+    assertEquals(2, issueAttempts)
+    assertEquals("tok-refreshed-2", storage.loadSessionToken())
+  }
+
+  @Test
+  fun failedSessionRenewalClearsOnlySessionTokenAndKeepsDeviceIdentity() = runTest {
+    val base = FakeBackendApi().apply {
+      registerStatus = "ACTIVE"
+      deviceStatus = "ACTIVE"
+    }
+    val api = object : SecurityApiService by base {
+      override suspend fun checkDeviceStatus(deviceId: String): Response<DeviceStatusResponse> {
+        return Response.error(
+          401,
+          """{"code":"invalid_session","message":"Invalid session"}"""
+            .toResponseBody("application/json".toMediaType()),
+        )
+      }
+
+      override suspend fun authenticateDevice(request: DeviceAuthenticateRequest): Response<DeviceAuthenticateResponse> {
+        return Response.error(
+          401,
+          """{"code":"invalid_session","message":"Invalid session"}"""
+            .toResponseBody("application/json".toMediaType()),
+        )
+      }
+    }
+
+    val storage = InMemorySecureStorage()
+    val repo = RealSecurityRepository(
+      keyIdentityProvider = InMemoryKeyIdentityProvider(),
+      secureStorage = storage,
+      apiServiceFactory = { api },
+      rootEvaluator = { RootCheckResult(false, emptyList(), base.nowMs) },
+      clock = { base.nowMs },
+    )
+    repo.registerDevice("ACT-D695-9K2P-H246", "realme RMX2103")
+    assertNotNull(storage.loadSessionToken())
+
+    val statusResult = repo.checkDeviceStatus()
+    assertTrue(statusResult is SecurityResult.Failure)
+    assertEquals(SecurityError.INVALID_SESSION, (statusResult as SecurityResult.Failure).error)
+    assertNull(storage.loadSessionToken())
+    assertNotNull(storage.loadDeviceIdentity())
+  }
+
+  private fun fakeChain(
+    initialRequest: Request,
+    onProceed: (Request) -> Unit,
+  ): Interceptor.Chain {
+    return object : Interceptor.Chain {
+      override fun request(): Request = initialRequest
+      override fun proceed(request: Request): okhttp3.Response {
+        onProceed(request)
+        return okhttp3.Response.Builder()
+          .request(request)
+          .protocol(Protocol.HTTP_1_1)
+          .code(200)
+          .message("OK")
+          .body("{}".toResponseBody("application/json".toMediaType()))
+          .build()
+      }
+      override fun connection() = null
+      override fun call() = throw UnsupportedOperationException()
+      override fun connectTimeoutMillis() = 15_000
+      override fun withConnectTimeout(timeout: Int, unit: TimeUnit) = this
+      override fun readTimeoutMillis() = 20_000
+      override fun withReadTimeout(timeout: Int, unit: TimeUnit) = this
+      override fun writeTimeoutMillis() = 20_000
+      override fun withWriteTimeout(timeout: Int, unit: TimeUnit) = this
+    }
   }
 }

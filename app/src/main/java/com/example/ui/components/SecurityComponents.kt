@@ -492,7 +492,9 @@ fun SecurityFeedbackBanner(
     modifier = modifier,
   ) {
     val isError = error != null
-    val isWarning = error == SecurityError.DEVICE_PENDING_APPROVAL || error == SecurityError.SECURITY_KEY_EXPIRED
+    val isWarning = error == SecurityError.DEVICE_PENDING_APPROVAL ||
+      error == SecurityError.SECURITY_KEY_EXPIRED ||
+      error == SecurityError.EXPIRED_ACTIVATION_KEY
     val (bg, fg, border) = when {
       isWarning -> Triple(brand.warningBg, brand.warning, brand.inputBorder)
       isError -> Triple(brand.errorBg, brand.error, brand.error.copy(alpha = 0.3f))
