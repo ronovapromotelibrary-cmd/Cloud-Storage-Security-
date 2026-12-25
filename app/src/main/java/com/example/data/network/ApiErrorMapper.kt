@@ -112,6 +112,32 @@ object ApiErrorMapper {
         }
       }
 
+      // Activation & browser challenge errors (checked before generic activation+expired key checks)
+      combinedText.contains("replay") ||
+        combinedText.contains("challenge_used") ||
+        combinedText.contains("challenge_already_used") ||
+        combinedText.contains("challenge already used") ||
+        ((!isRegistration || combinedText.contains("challenge")) &&
+          (combinedText.contains("already consumed") || combinedText.contains("already_consumed"))) ->
+        SecurityError.CHALLENGE_ALREADY_USED
+      combinedText.contains("challenge_expired") ||
+        combinedText.contains("expired_challenge") ||
+        combinedText.contains("challenge expired") ||
+        combinedText.contains("expired challenge") ->
+        SecurityError.CHALLENGE_EXPIRED
+      isActivation && (
+        combinedText.contains("invalid_signature") ||
+          combinedText.contains("invalid signature") ||
+          combinedText.contains("signature verification") ||
+          combinedText.contains("invalid_challenge") ||
+          combinedText.contains("invalid challenge") ||
+          (combinedText.contains("challengeid") && combinedText.contains("signature")) ||
+          (combinedText.contains("timestamp") && combinedText.contains("signature"))
+        ) ->
+        SecurityError.DEVICE_ACTIVATION_FAILED
+      combinedText.contains("invalid_challenge") ->
+        SecurityError.INVALID_BROWSER_CHALLENGE
+
       // Activation key checks (especially important during Step 1 registration)
       (combinedText.contains("expired_activation") ||
         (mentionsActivationOrKey && mentionsExpired) ||
@@ -133,14 +159,6 @@ object ApiErrorMapper {
         combinedText.contains("activation key") ||
         (isRegistration && mentionsInvalid && !mentionsSession)) ->
         SecurityError.INVALID_ACTIVATION_KEY
-
-      // Browser challenge errors
-      combinedText.contains("replay") || combinedText.contains("challenge_used") ->
-        SecurityError.CHALLENGE_ALREADY_USED
-      combinedText.contains("challenge_expired") ->
-        SecurityError.CHALLENGE_EXPIRED
-      combinedText.contains("invalid_challenge") ->
-        SecurityError.INVALID_BROWSER_CHALLENGE
 
       // One-time security key errors
       !isRegistration && !isActivation && !isStatusCheck && (combinedText.contains("already_used") || combinedText.contains("reused")) ->

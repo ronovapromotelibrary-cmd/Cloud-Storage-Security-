@@ -1,5 +1,6 @@
 package com.example.data.network
 
+import com.example.data.model.ActivationChallengeResponse
 import com.example.data.model.ApiErrorResponse
 import com.example.data.model.AppSettings
 import com.example.data.model.BrowserAuthVerifyResponse
@@ -47,6 +48,10 @@ object FlexibleResponseAdapters {
             "session_expires_at", "sessionExpiresAt", "expires_at", "expiresAt", "expiry",
           ),
           challenge = map.string("challenge", "nonce"),
+          challengeId = map.string("challenge_id", "challengeId"),
+          challengeExpiresAtEpochMs = map.epochMillis(
+            "challenge_expires_at", "challengeExpiresAt", "challenge_expiry", "challengeExpiry",
+          ),
           message = map.string("message", "msg", "detail"),
           requireRootCheck = map.bool("require_root_check", "requireRootCheck", "root_check_required") ?: false,
         )
@@ -80,6 +85,32 @@ object FlexibleResponseAdapters {
           requireRootCheck = map.bool("require_root_check", "requireRootCheck") ?: false,
           revokedReason = map.string("revoked_reason", "revokedReason", "reason"),
           rejectedReason = map.string("rejected_reason", "rejectedReason"),
+          challengeId = map.string("challenge_id", "challengeId"),
+          challenge = map.string("challenge", "nonce"),
+          challengeExpiresAtEpochMs = map.epochMillis(
+            "challenge_expires_at", "challengeExpiresAt", "challenge_expiry", "challengeExpiry",
+          ),
+          message = map.string("message", "msg", "detail"),
+        )
+      })
+      .add(ActivationChallengeResponse::class.java, mapAdapter { map ->
+        ActivationChallengeResponse(
+          challengeId = map.string("challenge_id", "challengeId", "id"),
+          challenge = map.string("challenge", "nonce", "token"),
+          deviceId = map.string("device_id", "deviceId"),
+          issuedAtEpochMs = map.epochMillis("issued_at", "issuedAt", "created_at", "createdAt"),
+          expiresAtEpochMs = map.epochMillis(
+            "expires_at", "expiresAt", "expiry", "challenge_expires_at", "challengeExpiresAt",
+          ),
+          canonicalPayload = map.string(
+            "canonical_payload",
+            "canonicalPayload",
+            "payload",
+            "signing_payload",
+            "signingPayload",
+            "message_to_sign",
+            "messageToSign",
+          ),
           message = map.string("message", "msg", "detail"),
         )
       })

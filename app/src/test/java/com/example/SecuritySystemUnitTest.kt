@@ -1,5 +1,7 @@
 package com.example
 
+import com.example.data.model.ActivationChallengeRequest
+import com.example.data.model.ActivationChallengeResponse
 import com.example.data.model.AppSettings
 import com.example.data.model.BrowserAuthVerifyRequest
 import com.example.data.model.BrowserAuthVerifyResponse
@@ -141,15 +143,123 @@ class SecuritySystemUnitTest {
       }
     }
 
+    var lastActivateRequest: DeviceActivateRequest? = null
+    var activateCallCount = 0
+    var challengeCallCount = 0
+    var challengeCalls = mutableListOf<String>()
+    var challengeRoute404Mode = false
+    var challengeAltPost404Mode = false
+    var challengeGenericPost404Mode = false
+    var challengePath404Mode = false
+    var challengeActivationPath404Mode = false
+    var challengeQuery404Mode = false
+    var challengeExpiresAtOverride: Long? = null
+    var challengeDeviceIdOverride: String? = null
+    var fixedChallengeId: String? = null
+    var fixedChallengeValue: String? = null
+    var embeddedStatusChallengeId: String? = null
+    var embeddedStatusChallenge: String? = null
+    var embeddedStatusChallengeExpiresAt: Long? = null
+    var returnEmptyChallenge = false
+
     override suspend fun activateDevice(request: DeviceActivateRequest): Response<DeviceActivateResponse> {
+      activateCallCount++
+      lastActivateRequest = request
       if (failNetwork) throw IOException("offline")
       return Response.success(
         DeviceActivateResponse(
           status = deviceStatus,
+          deviceId = request.deviceId,
+          publicKeyFingerprint = request.keyFingerprint,
+          activated = deviceStatus == "ACTIVATED" || deviceStatus == "ACTIVE",
+          success = true,
           sessionToken = "tok-active",
           verifiedAtEpochMs = nowMs,
         ),
       )
+    }
+
+    private fun buildChallengeResponse(): Response<ActivationChallengeResponse> {
+      if (returnEmptyChallenge) {
+        return Response.success(ActivationChallengeResponse())
+      }
+      val id = fixedChallengeId ?: "ch_act_${++challengeCallCount}"
+      val value = fixedChallengeValue ?: "nonce_act_$challengeCallCount"
+      return Response.success(
+        ActivationChallengeResponse(
+          challengeId = id,
+          challenge = value,
+          deviceId = challengeDeviceIdOverride,
+          issuedAtEpochMs = nowMs,
+          expiresAtEpochMs = challengeExpiresAtOverride ?: (nowMs + 120_000L),
+        ),
+      )
+    }
+
+    override suspend fun requestActivationChallenge(
+      request: ActivationChallengeRequest,
+    ): Response<ActivationChallengeResponse> {
+      challengeCalls.add("POST_ACTIVATION_CHALLENGE")
+      if (failNetwork) throw IOException("offline")
+      if (challengeRoute404Mode) {
+        return Response.error(404, """{"message":"Security endpoint not found"}""".toResponseBody("application/json".toMediaType()))
+      }
+      return buildChallengeResponse()
+    }
+
+    override suspend fun requestActivationChallengeAltPost(
+      request: ActivationChallengeRequest,
+    ): Response<ActivationChallengeResponse> {
+      challengeCalls.add("POST_ACTIVATE_CHALLENGE")
+      if (failNetwork) throw IOException("offline")
+      if (challengeAltPost404Mode) {
+        return Response.error(404, """{"message":"Security endpoint not found"}""".toResponseBody("application/json".toMediaType()))
+      }
+      return buildChallengeResponse()
+    }
+
+    override suspend fun requestDeviceChallengePost(
+      request: ActivationChallengeRequest,
+    ): Response<ActivationChallengeResponse> {
+      challengeCalls.add("POST_DEVICES_CHALLENGE")
+      if (failNetwork) throw IOException("offline")
+      if (challengeGenericPost404Mode) {
+        return Response.error(404, """{"message":"Security endpoint not found"}""".toResponseBody("application/json".toMediaType()))
+      }
+      return buildChallengeResponse()
+    }
+
+    override suspend fun requestDeviceChallengeByPath(
+      deviceId: String,
+    ): Response<ActivationChallengeResponse> {
+      challengeCalls.add("GET_DEVICE_CHALLENGE_PATH")
+      if (failNetwork) throw IOException("offline")
+      if (challengePath404Mode) {
+        return Response.error(404, """{"message":"Security endpoint not found"}""".toResponseBody("application/json".toMediaType()))
+      }
+      return buildChallengeResponse()
+    }
+
+    override suspend fun requestActivationChallengeByPath(
+      deviceId: String,
+    ): Response<ActivationChallengeResponse> {
+      challengeCalls.add("GET_ACTIVATION_CHALLENGE_PATH")
+      if (failNetwork) throw IOException("offline")
+      if (challengeActivationPath404Mode) {
+        return Response.error(404, """{"message":"Security endpoint not found"}""".toResponseBody("application/json".toMediaType()))
+      }
+      return buildChallengeResponse()
+    }
+
+    override suspend fun requestActivationChallengeByQuery(
+      deviceId: String,
+    ): Response<ActivationChallengeResponse> {
+      challengeCalls.add("GET_ACTIVATION_CHALLENGE_QUERY")
+      if (failNetwork) throw IOException("offline")
+      if (challengeQuery404Mode) {
+        return Response.error(404, """{"message":"Security endpoint not found"}""".toResponseBody("application/json".toMediaType()))
+      }
+      return buildChallengeResponse()
     }
 
     var statusRoute404Mode = false
@@ -174,6 +284,9 @@ class SecuritySystemUnitTest {
           status = if (revoked) "REVOKED" else deviceStatus,
           lastVerifiedAtEpochMs = nowMs,
           serverTimeEpochMs = nowMs,
+          challengeId = embeddedStatusChallengeId,
+          challenge = embeddedStatusChallenge,
+          challengeExpiresAtEpochMs = embeddedStatusChallengeExpiresAt,
         ),
       )
     }
@@ -953,6 +1066,229 @@ class SecuritySystemUnitTest {
       fallback = SecurityError.ENDPOINT_NOT_FOUND,
     )
     assertEquals(SecurityError.SERVER_ERROR, err500.error)
+  }
+
+  @Test
+  fun activationHandshakeRequestsChallengeSendsRequiredFieldsAndSerializesContractKeys() = runTest {
+    val api = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "ACTIVATED"
+    }
+    val (repo, storage) = createRepo(api)
+    repo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+
+    val result = repo.activateDevice()
+    assertTrue(result is SecurityResult.Success)
+    assertEquals(DeviceStatus.ACTIVE, (result as SecurityResult.Success).data.status)
+    assertTrue(result.data.activationHandshakeCompleted)
+
+    val req = api.lastActivateRequest
+    assertNotNull(req)
+    assertEquals(listOf("POST_ACTIVATION_CHALLENGE"), api.challengeCalls)
+    assertEquals("ch_act_1", req?.challengeId)
+    assertEquals("nonce_act_1", req?.challenge)
+    assertEquals(api.nowMs, req?.timestampEpochMs)
+    assertTrue(!req?.signature.isNullOrBlank())
+    assertEquals(storage.loadDeviceIdentity()?.publicKeyFingerprint, req?.keyFingerprint)
+
+    val json = ApiClientFactory.moshi.adapter(DeviceActivateRequest::class.java).toJson(req!!)
+    assertTrue(json.contains("\"deviceId\""))
+    assertTrue(json.contains("\"challengeId\""))
+    assertTrue(json.contains("\"challenge\""))
+    assertTrue(json.contains("\"timestamp\""))
+    assertTrue(json.contains("\"signature\""))
+    assertTrue(json.contains("\"keyFingerprint\""))
+
+    // Stored pending challenge cleared after confirmed activation
+    assertNull(storage.loadDeviceIdentity()?.pendingActivationChallengeId)
+    assertNull(storage.loadDeviceIdentity()?.pendingActivationChallenge)
+  }
+
+  @Test
+  fun activationHandshakeFallsBackAcrossChallengeRoutesAndUsesEmbeddedStatusChallenge() = runTest {
+    val api = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "ACTIVATED"
+      challengeRoute404Mode = true
+      challengeAltPost404Mode = true
+    }
+    val (repo, _) = createRepo(api)
+    repo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+
+    val viaFallback = repo.activateDevice()
+    assertTrue(viaFallback is SecurityResult.Success)
+    assertEquals(
+      listOf("POST_ACTIVATION_CHALLENGE", "POST_ACTIVATE_CHALLENGE", "POST_DEVICES_CHALLENGE"),
+      api.challengeCalls,
+    )
+
+    // When all challenge endpoints 404, refresh status and consume embedded challenge
+    val api2 = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "APPROVED"
+      challengeRoute404Mode = true
+      challengeAltPost404Mode = true
+      challengeGenericPost404Mode = true
+      challengePath404Mode = true
+      challengeActivationPath404Mode = true
+      challengeQuery404Mode = true
+      embeddedStatusChallengeId = "ch_status_77"
+      embeddedStatusChallenge = "nonce_status_77"
+      embeddedStatusChallengeExpiresAt = nowMs + 60_000L
+    }
+    val (repo2, _) = createRepo(api2)
+    repo2.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    api2.deviceStatus = "ACTIVATED"
+    val viaStatus = repo2.activateDevice()
+    assertTrue(viaStatus is SecurityResult.Success)
+    assertEquals("ch_status_77", api2.lastActivateRequest?.challengeId)
+    assertEquals("nonce_status_77", api2.lastActivateRequest?.challenge)
+  }
+
+  @Test
+  fun activationHandshakeBlocksExpiredReplayedMismatchedAndMissingChallenges() = runTest {
+    // Expired challenge
+    val expiredApi = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "ACTIVATED"
+      challengeExpiresAtOverride = nowMs - 1000L
+    }
+    val (expiredRepo, _) = createRepo(expiredApi)
+    expiredRepo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    val expiredRes = expiredRepo.activateDevice()
+    assertTrue(expiredRes is SecurityResult.Failure)
+    assertEquals(SecurityError.CHALLENGE_EXPIRED, (expiredRes as SecurityResult.Failure).error)
+    assertEquals(0, expiredApi.activateCallCount)
+
+    // Replayed challenge (same challengeId/value after a prior successful activation)
+    val replayApi = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "ACTIVATED"
+      fixedChallengeId = "ch_fixed_1"
+      fixedChallengeValue = "nonce_fixed_1"
+    }
+    val (replayRepo, _) = createRepo(replayApi)
+    replayRepo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    assertTrue(replayRepo.activateDevice() is SecurityResult.Success)
+    val replayed = replayRepo.activateDevice()
+    assertTrue(replayed is SecurityResult.Failure)
+    assertEquals(SecurityError.CHALLENGE_ALREADY_USED, (replayed as SecurityResult.Failure).error)
+    assertEquals(1, replayApi.activateCallCount)
+
+    // Mismatched deviceId in challenge response
+    val mismatchApi = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "ACTIVATED"
+      challengeDeviceIdOverride = "OTHER-DEV-999"
+    }
+    val (mismatchRepo, _) = createRepo(mismatchApi)
+    mismatchRepo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    val mismatched = mismatchRepo.activateDevice()
+    assertTrue(mismatched is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_ACTIVATION_FAILED, (mismatched as SecurityResult.Failure).error)
+    assertEquals(0, mismatchApi.activateCallCount)
+
+    // Missing challenge when all endpoints 404 and status includes no challengeId
+    val missingApi = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "APPROVED"
+      challengeRoute404Mode = true
+      challengeAltPost404Mode = true
+      challengeGenericPost404Mode = true
+      challengePath404Mode = true
+      challengeActivationPath404Mode = true
+      challengeQuery404Mode = true
+    }
+    val (missingRepo, _) = createRepo(missingApi)
+    missingRepo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    val missing = missingRepo.activateDevice()
+    assertTrue(missing is SecurityResult.Failure)
+    assertEquals(SecurityError.DEVICE_ACTIVATION_FAILED, (missing as SecurityResult.Failure).error)
+    assertEquals(0, missingApi.activateCallCount)
+  }
+
+  @Test
+  fun activationHandshakeRetriesSigningOnceOnTransientFailure() = runTest {
+    val api = FakeBackendApi().apply {
+      registerStatus = "APPROVED"
+      deviceStatus = "ACTIVATED"
+    }
+    var signCalls = 0
+    val baseKeys = InMemoryKeyIdentityProvider()
+    val flakyKeys = object : KeyIdentityProvider by baseKeys {
+      override fun signCanonicalString(canonical: String): String {
+        signCalls++
+        if (signCalls == 1) throw IllegalStateException("Transient TEE error")
+        return baseKeys.signCanonicalString(canonical)
+      }
+    }
+    val storage = InMemorySecureStorage()
+    val repo = RealSecurityRepository(
+      keyIdentityProvider = flakyKeys,
+      secureStorage = storage,
+      apiServiceFactory = { api },
+      rootEvaluator = { RootCheckResult(false, emptyList(), api.nowMs) },
+      clock = { api.nowMs },
+    )
+    repo.registerDevice("RNV-ACT-GOOD-1234", "realme RMX2103")
+    val result = repo.activateDevice()
+    assertTrue(result is SecurityResult.Success)
+    assertEquals(2, signCalls)
+  }
+
+  @Test
+  fun flexibleAdapterParsesActivationChallengeEnvelopeAndErrorMapperHandlesHandshakeErrors() {
+    val adapter = ApiClientFactory.moshi.adapter(ActivationChallengeResponse::class.java)
+    val json = """
+      {
+        "data": {
+          "challengeId": "ch_env_42",
+          "nonce": "nonce_env_42",
+          "deviceId": "adev_43030ce15da66404",
+          "expiresAt": "2026-12-26T00:00:00Z"
+        }
+      }
+    """.trimIndent()
+    val parsed = adapter.fromJson(json)
+    assertNotNull(parsed)
+    assertEquals("ch_env_42", parsed?.challengeId)
+    assertEquals("nonce_env_42", parsed?.challenge)
+    assertEquals("adev_43030ce15da66404", parsed?.deviceId)
+    assertNotNull(parsed?.expiresAtEpochMs)
+
+    val expiredChallengeErr = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        400,
+        """{"code":"challenge_expired","message":"Activation challenge expired"}"""
+          .toResponseBody("application/json".toMediaType()),
+      ),
+      fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
+    )
+    assertEquals(SecurityError.CHALLENGE_EXPIRED, expiredChallengeErr.error)
+
+    val replayedChallengeErr = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        409,
+        """{"message":"Challenge already consumed"}"""
+          .toResponseBody("application/json".toMediaType()),
+      ),
+      fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
+    )
+    assertEquals(SecurityError.CHALLENGE_ALREADY_USED, replayedChallengeErr.error)
+
+    val missingFieldsErr = ApiErrorMapper.mapHttpFailure(
+      response = Response.error<Any>(
+        400,
+        """{"message":"challengeId, timestamp, and signature are required for activation handshake."}"""
+          .toResponseBody("application/json".toMediaType()),
+      ),
+      fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
+    )
+    assertEquals(SecurityError.DEVICE_ACTIVATION_FAILED, missingFieldsErr.error)
+    assertEquals(
+      "challengeId, timestamp, and signature are required for activation handshake.",
+      missingFieldsErr.detail,
+    )
   }
 
   private fun fakeChain(

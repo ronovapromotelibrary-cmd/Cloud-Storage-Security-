@@ -13,6 +13,11 @@ object SecurityEndpoints {
   // Primary routes under /api/v1/security/
   const val DEVICES_REGISTER = "devices/register"
   const val DEVICES_ACTIVATE = "devices/activate"
+  const val DEVICES_ACTIVATION_CHALLENGE = "devices/activation-challenge"
+  const val DEVICES_ACTIVATE_CHALLENGE = "devices/activate/challenge"
+  const val DEVICES_CHALLENGE = "devices/challenge"
+  const val DEVICES_CHALLENGE_BY_PATH = "devices/{deviceId}/challenge"
+  const val DEVICES_ACTIVATION_CHALLENGE_BY_PATH = "devices/{deviceId}/activation-challenge"
   const val DEVICES_AUTHENTICATE = "devices/authenticate"
   const val DEVICES_RENEW = "devices/renew"
   const val DEVICES_UNREGISTER = "devices/unregister"

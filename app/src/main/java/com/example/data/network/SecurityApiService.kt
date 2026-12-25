@@ -1,5 +1,7 @@
 package com.example.data.network
 
+import com.example.data.model.ActivationChallengeRequest
+import com.example.data.model.ActivationChallengeResponse
 import com.example.data.model.BrowserAuthVerifyRequest
 import com.example.data.model.BrowserAuthVerifyResponse
 import com.example.data.model.DeviceActivateRequest
@@ -36,6 +38,36 @@ interface SecurityApiService {
   suspend fun activateDevice(
     @Body request: DeviceActivateRequest,
   ): Response<DeviceActivateResponse>
+
+  @POST(SecurityEndpoints.DEVICES_ACTIVATION_CHALLENGE)
+  suspend fun requestActivationChallenge(
+    @Body request: ActivationChallengeRequest,
+  ): Response<ActivationChallengeResponse>
+
+  @POST(SecurityEndpoints.DEVICES_ACTIVATE_CHALLENGE)
+  suspend fun requestActivationChallengeAltPost(
+    @Body request: ActivationChallengeRequest,
+  ): Response<ActivationChallengeResponse>
+
+  @POST(SecurityEndpoints.DEVICES_CHALLENGE)
+  suspend fun requestDeviceChallengePost(
+    @Body request: ActivationChallengeRequest,
+  ): Response<ActivationChallengeResponse>
+
+  @GET(SecurityEndpoints.DEVICES_CHALLENGE_BY_PATH)
+  suspend fun requestDeviceChallengeByPath(
+    @Path("deviceId") deviceId: String,
+  ): Response<ActivationChallengeResponse>
+
+  @GET(SecurityEndpoints.DEVICES_ACTIVATION_CHALLENGE_BY_PATH)
+  suspend fun requestActivationChallengeByPath(
+    @Path("deviceId") deviceId: String,
+  ): Response<ActivationChallengeResponse>
+
+  @GET(SecurityEndpoints.DEVICES_ACTIVATION_CHALLENGE)
+  suspend fun requestActivationChallengeByQuery(
+    @Query("device_id") deviceId: String,
+  ): Response<ActivationChallengeResponse>
 
   @GET(SecurityEndpoints.DEVICES_STATUS_BY_PATH)
   suspend fun checkDeviceStatus(

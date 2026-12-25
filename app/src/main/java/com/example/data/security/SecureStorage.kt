@@ -109,6 +109,9 @@ class AndroidSecureStorage(
       put("lastSyncAtEpochMs", identity.lastSyncAtEpochMs ?: JSONObject.NULL)
       put("adminRootCheckRequired", identity.adminRootCheckRequired)
       put("activationHandshakeCompleted", identity.activationHandshakeCompleted)
+      put("pendingActivationChallengeId", identity.pendingActivationChallengeId ?: JSONObject.NULL)
+      put("pendingActivationChallenge", identity.pendingActivationChallenge ?: JSONObject.NULL)
+      put("pendingActivationChallengeExpiresAtEpochMs", identity.pendingActivationChallengeExpiresAtEpochMs ?: JSONObject.NULL)
     }
     writeEncrypted(KEY_DEVICE_IDENTITY, json.toString())
   }
@@ -138,6 +141,12 @@ class AndroidSecureStorage(
           "activationHandshakeCompleted",
           status == DeviceStatus.ACTIVE,
         ),
+        pendingActivationChallengeId = json.optString("pendingActivationChallengeId")
+          .takeIf { !json.isNull("pendingActivationChallengeId") && it.isNotBlank() },
+        pendingActivationChallenge = json.optString("pendingActivationChallenge")
+          .takeIf { !json.isNull("pendingActivationChallenge") && it.isNotBlank() },
+        pendingActivationChallengeExpiresAtEpochMs = json.optLong("pendingActivationChallengeExpiresAtEpochMs")
+          .takeIf { !json.isNull("pendingActivationChallengeExpiresAtEpochMs") && it > 0L },
       )
     }.getOrNull()
   }

@@ -25,6 +25,8 @@ data class DeviceRegisterResponse(
   @Json(name = "session_token") val sessionToken: String? = null,
   @Json(name = "session_expires_at") val sessionExpiresAtEpochMs: Long? = null,
   @Json(name = "challenge") val challenge: String? = null,
+  @Json(name = "challenge_id") val challengeId: String? = null,
+  @Json(name = "challenge_expires_at") val challengeExpiresAtEpochMs: Long? = null,
   @Json(name = "message") val message: String? = null,
   @Json(name = "require_root_check") val requireRootCheck: Boolean = false,
 )
@@ -32,18 +34,45 @@ data class DeviceRegisterResponse(
 @JsonClass(generateAdapter = true)
 data class DeviceStatusRequest(
   @Json(name = "device_id") val deviceId: String,
+  @Json(name = "deviceId") val deviceIdCamel: String = deviceId,
+)
+
+@JsonClass(generateAdapter = true)
+data class ActivationChallengeRequest(
+  @Json(name = "device_id") val deviceId: String,
+  @Json(name = "deviceId") val deviceIdCamel: String = deviceId,
+  @Json(name = "public_key_fingerprint") val publicKeyFingerprint: String? = null,
+  @Json(name = "keyFingerprint") val keyFingerprint: String? = publicKeyFingerprint,
+)
+
+@JsonClass(generateAdapter = true)
+data class ActivationChallengeResponse(
+  @Json(name = "challenge_id") val challengeId: String? = null,
+  @Json(name = "challenge") val challenge: String? = null,
+  @Json(name = "device_id") val deviceId: String? = null,
+  @Json(name = "issued_at") val issuedAtEpochMs: Long? = null,
+  @Json(name = "expires_at") val expiresAtEpochMs: Long? = null,
+  @Json(name = "canonical_payload") val canonicalPayload: String? = null,
+  @Json(name = "message") val message: String? = null,
 )
 
 @JsonClass(generateAdapter = true)
 data class DeviceActivateRequest(
-  @Json(name = "device_id") val deviceId: String,
-  @Json(name = "challenge_signature") val challengeSignature: String,
+  @Json(name = "deviceId") val deviceId: String,
+  @Json(name = "device_id") val deviceIdSnake: String = deviceId,
+  @Json(name = "challengeId") val challengeId: String,
+  @Json(name = "challenge_id") val challengeIdSnake: String = challengeId,
+  @Json(name = "challenge") val challenge: String,
+  @Json(name = "challenge_nonce") val challengeNonce: String = challenge,
   @Json(name = "timestamp") val timestampEpochMs: Long,
-  @Json(name = "biometric_enabled") val biometricEnabled: Boolean,
-  @Json(name = "challenge_nonce") val challengeNonce: String? = null,
+  @Json(name = "signature") val signature: String,
+  @Json(name = "challenge_signature") val challengeSignature: String = signature,
+  @Json(name = "keyFingerprint") val keyFingerprint: String,
+  @Json(name = "public_key_fingerprint") val publicKeyFingerprint: String = keyFingerprint,
   @Json(name = "public_key") val publicKeyBase64: String? = null,
-  @Json(name = "public_key_fingerprint") val publicKeyFingerprint: String? = null,
+  @Json(name = "signatureAlg") val signatureAlgCamel: String = "SHA256withECDSA",
   @Json(name = "signature_alg") val signatureAlg: String = "SHA256withECDSA",
+  @Json(name = "biometric_enabled") val biometricEnabled: Boolean = false,
 )
 
 @JsonClass(generateAdapter = true)
@@ -71,6 +100,9 @@ data class DeviceStatusResponse(
   @Json(name = "require_root_check") val requireRootCheck: Boolean = false,
   @Json(name = "revoked_reason") val revokedReason: String? = null,
   @Json(name = "rejected_reason") val rejectedReason: String? = null,
+  @Json(name = "challenge_id") val challengeId: String? = null,
+  @Json(name = "challenge") val challenge: String? = null,
+  @Json(name = "challenge_expires_at") val challengeExpiresAtEpochMs: Long? = null,
   @Json(name = "message") val message: String? = null,
 )
 

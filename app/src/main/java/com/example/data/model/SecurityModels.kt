@@ -120,6 +120,9 @@ data class DeviceIdentity(
   val lastSyncAtEpochMs: Long?,
   val adminRootCheckRequired: Boolean = false,
   val activationHandshakeCompleted: Boolean = false,
+  val pendingActivationChallengeId: String? = null,
+  val pendingActivationChallenge: String? = null,
+  val pendingActivationChallengeExpiresAtEpochMs: Long? = null,
 )
 
 data class RootCheckResult(

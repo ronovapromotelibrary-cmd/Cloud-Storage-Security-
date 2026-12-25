@@ -1,6 +1,8 @@
 package com.example.data.repository
 
 import android.os.Build
+import com.example.data.model.ActivationChallengeRequest
+import com.example.data.model.ActivationChallengeResponse
 import com.example.data.model.AppSettings
 import com.example.data.model.BrowserAuthApproval
 import com.example.data.model.BrowserAuthChallenge
@@ -164,6 +166,8 @@ class RealSecurityRepository(
 
       val mappedStatus = parseDeviceStatus(body.status)
       val now = clock()
+      val regChallengeId = body.challengeId?.takeIf { it.isNotBlank() } ?: body.challenge?.takeIf { it.isNotBlank() }
+      val regChallenge = body.challenge?.takeIf { it.isNotBlank() } ?: body.challengeId?.takeIf { it.isNotBlank() }
       val identity = DeviceIdentity(
         deviceId = body.deviceId.ifBlank { keyInfo.deviceId },
         deviceName = cleanLabel,
@@ -180,6 +184,9 @@ class RealSecurityRepository(
         lastSyncAtEpochMs = now,
         adminRootCheckRequired = body.requireRootCheck,
         activationHandshakeCompleted = false,
+        pendingActivationChallengeId = regChallengeId,
+        pendingActivationChallenge = regChallenge,
+        pendingActivationChallengeExpiresAtEpochMs = if (regChallengeId != null) body.challengeExpiresAtEpochMs else null,
       )
       secureStorage.saveDeviceIdentity(identity)
       if (!body.sessionToken.isNullOrBlank()) {
@@ -236,6 +243,8 @@ class RealSecurityRepository(
       }
       val now = clock()
       val label = "${Build.MANUFACTURER.orEmpty()} ${Build.MODEL.orEmpty()}".trim().ifBlank { "Android Device" }
+      val syncChallengeId = body.challengeId?.takeIf { it.isNotBlank() } ?: body.challenge?.takeIf { it.isNotBlank() }
+      val syncChallenge = body.challenge?.takeIf { it.isNotBlank() } ?: body.challengeId?.takeIf { it.isNotBlank() }
       val recovered = DeviceIdentity(
         deviceId = body.deviceId.ifBlank { keyInfo.deviceId },
         deviceName = label,
@@ -252,6 +261,9 @@ class RealSecurityRepository(
         lastSyncAtEpochMs = now,
         adminRootCheckRequired = body.requireRootCheck,
         activationHandshakeCompleted = mappedStatus == DeviceStatus.ACTIVE && body.lastVerifiedAtEpochMs != null,
+        pendingActivationChallengeId = syncChallengeId,
+        pendingActivationChallenge = syncChallenge,
+        pendingActivationChallengeExpiresAtEpochMs = if (syncChallengeId != null) body.challengeExpiresAtEpochMs else null,
       )
       secureStorage.saveDeviceIdentity(recovered)
       when (mappedStatus) {
@@ -308,37 +320,81 @@ class RealSecurityRepository(
     if (apiResult is SecurityResult.Failure) return@withContext apiResult
     val api = (apiResult as SecurityResult.Success).data
     val settings = secureStorage.getSettings()
-    val timestamp = clock()
-    val nonce = UUID.randomUUID().toString()
-    val challengePayload = "ACTIVATE|${current.deviceId}|$timestamp|$nonce|${current.publicKeyFingerprint}"
-    val signature = runCatching { keyIdentityProvider.signCanonicalString(challengePayload) }
-      .getOrElse {
-        return@withContext SecurityResult.Failure(
-          SecurityError.DEVICE_ACTIVATION_FAILED,
-          "Failed to sign activation challenge with Android Keystore.",
-        )
-      }
 
     return@withContext executeWithSessionRetry(biometricVerified = false) {
       try {
+        val attemptStartMs = clock()
+        // Step 1: Request a fresh activation challenge associated with this Device ID.
+        val challengeResolution = resolveActivationChallenge(api, current, attemptStartMs)
+        if (challengeResolution is SecurityResult.Failure) {
+          return@executeWithSessionRetry challengeResolution
+        }
+        val challenge = (challengeResolution as SecurityResult.Success).data
+        val replayKey = CryptoUtils.sha256Hex("ACT:${challenge.challengeId}:${challenge.challenge}")
+
+        // Step 2: Reject expired or already-consumed challenges before signing.
+        val checkNow = clock()
+        if (challenge.expiresAtEpochMs != null && challenge.expiresAtEpochMs <= checkNow) {
+          clearPendingChallenge(current)
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.CHALLENGE_EXPIRED,
+            "Activation challenge has expired. Request a new challenge and retry.",
+          )
+        }
+        if (secureStorage.isChallengeNonceUsed(replayKey)) {
+          clearPendingChallenge(current)
+          return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.CHALLENGE_ALREADY_USED,
+            "This activation challenge was already consumed. Request a fresh challenge and retry.",
+          )
+        }
+
+        // Step 3: Use a single consistent UTC Unix timestamp (ms) in both payload and request.
+        val timestamp = clock()
+        val canonicalPayload = selectCanonicalActivationPayload(
+          serverPayload = challenge.canonicalPayload,
+          deviceId = current.deviceId,
+          challengeId = challenge.challengeId,
+          challenge = challenge.challenge,
+          timestampEpochMs = timestamp,
+          keyFingerprint = current.publicKeyFingerprint,
+        )
+
+        // Step 4: Sign canonical payload with existing Hardware Keystore EC P-256 private key.
+        val signature = signWithSingleRetry(canonicalPayload)
+          ?: return@executeWithSessionRetry SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            "Failed to sign activation challenge with Android Keystore.",
+          )
+
+        // Step 5: Submit signed activation handshake containing all required contract fields.
         val response = api.activateDevice(
           DeviceActivateRequest(
             deviceId = current.deviceId,
-            challengeSignature = signature,
+            challengeId = challenge.challengeId,
+            challenge = challenge.challenge,
             timestampEpochMs = timestamp,
-            biometricEnabled = settings.biometricEnabled,
-            challengeNonce = nonce,
+            signature = signature,
+            keyFingerprint = current.publicKeyFingerprint,
             publicKeyBase64 = current.publicKeyBase64,
-            publicKeyFingerprint = current.publicKeyFingerprint,
-            signatureAlg = "SHA256withECDSA",
+            biometricEnabled = settings.biometricEnabled,
           ),
         )
-        val latency = (clock() - timestamp).coerceAtLeast(1L)
+        val latency = (clock() - attemptStartMs).coerceAtLeast(1L)
         if (!response.isSuccessful) {
-          return@executeWithSessionRetry ApiErrorMapper.mapHttpFailure(
+          val failure = ApiErrorMapper.mapHttpFailure(
             response,
             fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
           )
+          val detailLower = failure.detail.orEmpty().lowercase()
+          val shouldClearChallenge = failure.error == SecurityError.CHALLENGE_EXPIRED ||
+            failure.error == SecurityError.CHALLENGE_ALREADY_USED ||
+            (failure.error == SecurityError.DEVICE_ACTIVATION_FAILED &&
+              (detailLower.contains("challenge") || detailLower.contains("signature") || detailLower.contains("timestamp")))
+          if (shouldClearChallenge) {
+            clearPendingChallenge(current)
+          }
+          return@executeWithSessionRetry failure
         }
         val body = response.body()
           ?: return@executeWithSessionRetry SecurityResult.Failure(
@@ -375,6 +431,9 @@ class RealSecurityRepository(
             current.copy(
               status = DeviceStatus.REVOKED,
               activationHandshakeCompleted = false,
+              pendingActivationChallengeId = null,
+              pendingActivationChallenge = null,
+              pendingActivationChallengeExpiresAtEpochMs = null,
               lastSyncAtEpochMs = clock(),
             ),
           )
@@ -389,6 +448,9 @@ class RealSecurityRepository(
             current.copy(
               status = DeviceStatus.REJECTED,
               activationHandshakeCompleted = false,
+              pendingActivationChallengeId = null,
+              pendingActivationChallenge = null,
+              pendingActivationChallengeExpiresAtEpochMs = null,
               lastSyncAtEpochMs = clock(),
             ),
           )
@@ -402,6 +464,9 @@ class RealSecurityRepository(
             current.copy(
               status = DeviceStatus.PENDING_APPROVAL,
               activationHandshakeCompleted = false,
+              pendingActivationChallengeId = null,
+              pendingActivationChallenge = null,
+              pendingActivationChallengeExpiresAtEpochMs = null,
               lastSyncAtEpochMs = clock(),
             ),
           )
@@ -415,6 +480,9 @@ class RealSecurityRepository(
             current.copy(
               status = mappedStatus,
               activationHandshakeCompleted = false,
+              pendingActivationChallengeId = null,
+              pendingActivationChallenge = null,
+              pendingActivationChallengeExpiresAtEpochMs = null,
               lastSyncAtEpochMs = clock(),
             ),
           )
@@ -424,6 +492,8 @@ class RealSecurityRepository(
           )
         }
 
+        // Mark challenge consumed only after backend confirms cryptographic activation.
+        secureStorage.markChallengeNonceUsed(replayKey)
         if (!body.sessionToken.isNullOrBlank()) {
           secureStorage.saveSessionToken(body.sessionToken)
         }
@@ -433,6 +503,9 @@ class RealSecurityRepository(
           lastVerifiedAtEpochMs = body.verifiedAtEpochMs ?: clock(),
           lastSyncAtEpochMs = clock(),
           activationHandshakeCompleted = true,
+          pendingActivationChallengeId = null,
+          pendingActivationChallenge = null,
+          pendingActivationChallengeExpiresAtEpochMs = null,
         )
         secureStorage.saveDeviceIdentity(updated)
         SecurityResult.Success(updated, latencyMs = latency)
@@ -473,13 +546,37 @@ class RealSecurityRepository(
           DeviceStatus.ACTIVE -> current.activationHandshakeCompleted || body.lastVerifiedAtEpochMs != null
           else -> false
         }
+        val now = clock()
+        val serverChallengeId = body.challengeId?.takeIf { it.isNotBlank() } ?: body.challenge?.takeIf { it.isNotBlank() }
+        val serverChallenge = body.challenge?.takeIf { it.isNotBlank() } ?: body.challengeId?.takeIf { it.isNotBlank() }
+        val keepExistingPending = mappedStatus in setOf(DeviceStatus.APPROVED, DeviceStatus.ACTIVATION_REQUIRED) &&
+          (current.pendingActivationChallengeExpiresAtEpochMs == null ||
+            current.pendingActivationChallengeExpiresAtEpochMs > now)
+        val nextChallengeId = when {
+          serverChallengeId != null -> serverChallengeId
+          keepExistingPending -> current.pendingActivationChallengeId
+          else -> null
+        }
+        val nextChallenge = when {
+          serverChallengeId != null -> serverChallenge
+          keepExistingPending -> current.pendingActivationChallenge
+          else -> null
+        }
+        val nextChallengeExpiresAt = when {
+          serverChallengeId != null -> body.challengeExpiresAtEpochMs
+          keepExistingPending -> current.pendingActivationChallengeExpiresAtEpochMs
+          else -> null
+        }
         val updated = current.copy(
           status = mappedStatus,
           lastVerifiedAtEpochMs = body.lastVerifiedAtEpochMs ?: body.approvedAtEpochMs ?: current.lastVerifiedAtEpochMs,
           sessionExpiresAtEpochMs = body.sessionExpiresAtEpochMs ?: current.sessionExpiresAtEpochMs,
-          lastSyncAtEpochMs = clock(),
+          lastSyncAtEpochMs = now,
           adminRootCheckRequired = body.requireRootCheck,
           activationHandshakeCompleted = handshakeDone,
+          pendingActivationChallengeId = nextChallengeId,
+          pendingActivationChallenge = nextChallenge,
+          pendingActivationChallengeExpiresAtEpochMs = nextChallengeExpiresAt,
         )
         secureStorage.saveDeviceIdentity(updated)
         when (mappedStatus) {
@@ -1011,6 +1108,250 @@ class RealSecurityRepository(
     if (!ApiErrorMapper.isRouteNotFoundResponse(byPost)) return byPost
 
     // All read-only status route shapes returned 404; return the primary error for accurate diagnostics.
+    return primary
+  }
+
+  private data class ValidatedActivationChallenge(
+    val challengeId: String,
+    val challenge: String,
+    val expiresAtEpochMs: Long?,
+    val canonicalPayload: String?,
+  )
+
+  private suspend fun resolveActivationChallenge(
+    api: SecurityApiService,
+    current: DeviceIdentity,
+    nowEpochMs: Long,
+  ): SecurityResult<ValidatedActivationChallenge> {
+    val challengeResponse = requestActivationChallengeWithFallback(api, current)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(challengeResponse)) {
+      if (!challengeResponse.isSuccessful) {
+        return ApiErrorMapper.mapHttpFailure(
+          challengeResponse,
+          fallback = SecurityError.DEVICE_ACTIVATION_FAILED,
+        )
+      }
+      val body = challengeResponse.body()
+        ?: return SecurityResult.Failure(
+          SecurityError.DEVICE_ACTIVATION_FAILED,
+          "Backend returned an empty activation challenge response.",
+        )
+      if (!body.deviceId.isNullOrBlank() && body.deviceId != current.deviceId) {
+        return SecurityResult.Failure(
+          SecurityError.DEVICE_ACTIVATION_FAILED,
+          "Activation challenge Device ID mismatch. Handshake aborted.",
+        )
+      }
+      val effectiveId = body.challengeId?.takeIf { it.isNotBlank() }
+        ?: body.challenge?.takeIf { it.isNotBlank() }
+      val effectiveChallenge = body.challenge?.takeIf { it.isNotBlank() }
+        ?: body.challengeId?.takeIf { it.isNotBlank() }
+      if (effectiveId.isNullOrBlank() || effectiveChallenge.isNullOrBlank()) {
+        return SecurityResult.Failure(
+          SecurityError.DEVICE_ACTIVATION_FAILED,
+          body.message ?: "Backend did not return a valid activation challengeId.",
+        )
+      }
+      return SecurityResult.Success(
+        ValidatedActivationChallenge(
+          challengeId = effectiveId,
+          challenge = effectiveChallenge,
+          expiresAtEpochMs = body.expiresAtEpochMs,
+          canonicalPayload = body.canonicalPayload,
+        ),
+      )
+    }
+
+    // All challenge routes returned router-level 404; check unexpired/unconsumed embedded challenge.
+    val storedChallenge = readUsableStoredChallenge(current, nowEpochMs)
+    if (storedChallenge != null) return SecurityResult.Success(storedChallenge)
+
+    // Refresh device status once to pick up any challenge issued alongside Admin Panel approval.
+    val statusResponse = fetchStatusWithFallback(api, current.deviceId)
+    if (statusResponse.isSuccessful) {
+      val statusBody = statusResponse.body()
+      if (statusBody != null) {
+        if (statusBody.deviceId.isNotBlank() && statusBody.deviceId != current.deviceId) {
+          return SecurityResult.Failure(
+            SecurityError.DEVICE_ACTIVATION_FAILED,
+            "Backend returned a status record for a different Device ID.",
+          )
+        }
+        val mappedStatus = parseDeviceStatus(statusBody.status)
+        if (mappedStatus == DeviceStatus.REVOKED) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = DeviceStatus.REVOKED,
+              activationHandshakeCompleted = false,
+              pendingActivationChallengeId = null,
+              pendingActivationChallenge = null,
+              pendingActivationChallengeExpiresAtEpochMs = null,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          secureStorage.saveCurrentKey(null)
+          return SecurityResult.Failure(
+            SecurityError.DEVICE_REVOKED,
+            statusBody.revokedReason ?: statusBody.message ?: "This device has been revoked from the Admin Panel.",
+          )
+        }
+        if (mappedStatus == DeviceStatus.REJECTED) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = DeviceStatus.REJECTED,
+              activationHandshakeCompleted = false,
+              pendingActivationChallengeId = null,
+              pendingActivationChallenge = null,
+              pendingActivationChallengeExpiresAtEpochMs = null,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          return SecurityResult.Failure(
+            SecurityError.DEVICE_REJECTED,
+            statusBody.rejectedReason ?: statusBody.message ?: "Device approval was rejected in the Admin Panel.",
+          )
+        }
+        if (mappedStatus == DeviceStatus.PENDING_APPROVAL) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = DeviceStatus.PENDING_APPROVAL,
+              activationHandshakeCompleted = false,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          return SecurityResult.Failure(
+            SecurityError.DEVICE_PENDING_APPROVAL,
+            statusBody.message ?: "Admin Panel approval is required before activating this device.",
+          )
+        }
+        val statusId = statusBody.challengeId?.takeIf { it.isNotBlank() }
+          ?: statusBody.challenge?.takeIf { it.isNotBlank() }
+        val statusValue = statusBody.challenge?.takeIf { it.isNotBlank() }
+          ?: statusBody.challengeId?.takeIf { it.isNotBlank() }
+        if (!statusId.isNullOrBlank() && !statusValue.isNullOrBlank()) {
+          secureStorage.saveDeviceIdentity(
+            current.copy(
+              status = mappedStatus,
+              pendingActivationChallengeId = statusId,
+              pendingActivationChallenge = statusValue,
+              pendingActivationChallengeExpiresAtEpochMs = statusBody.challengeExpiresAtEpochMs,
+              lastSyncAtEpochMs = clock(),
+            ),
+          )
+          return SecurityResult.Success(
+            ValidatedActivationChallenge(
+              challengeId = statusId,
+              challenge = statusValue,
+              expiresAtEpochMs = statusBody.challengeExpiresAtEpochMs,
+              canonicalPayload = null,
+            ),
+          )
+        }
+      }
+    }
+
+    clearPendingChallenge(current)
+    return SecurityResult.Failure(
+      SecurityError.DEVICE_ACTIVATION_FAILED,
+      "Backend did not issue an activation challenge (challenge endpoints returned HTTP 404 and device status included no challengeId). Ensure the server exposes an activation challenge endpoint or embeds challengeId in status/register responses.",
+    )
+  }
+
+  private fun readUsableStoredChallenge(
+    identity: DeviceIdentity,
+    nowEpochMs: Long,
+  ): ValidatedActivationChallenge? {
+    val storedId = identity.pendingActivationChallengeId?.takeIf { it.isNotBlank() }
+      ?: identity.pendingActivationChallenge?.takeIf { it.isNotBlank() }
+      ?: return null
+    val storedValue = identity.pendingActivationChallenge?.takeIf { it.isNotBlank() }
+      ?: storedId
+    val expiresAt = identity.pendingActivationChallengeExpiresAtEpochMs
+    if (expiresAt != null && expiresAt <= nowEpochMs) return null
+    val replayKey = CryptoUtils.sha256Hex("ACT:$storedId:$storedValue")
+    if (secureStorage.isChallengeNonceUsed(replayKey)) return null
+    return ValidatedActivationChallenge(
+      challengeId = storedId,
+      challenge = storedValue,
+      expiresAtEpochMs = expiresAt,
+      canonicalPayload = null,
+    )
+  }
+
+  private fun clearPendingChallenge(current: DeviceIdentity) {
+    if (
+      current.pendingActivationChallengeId == null &&
+      current.pendingActivationChallenge == null &&
+      current.pendingActivationChallengeExpiresAtEpochMs == null
+    ) {
+      return
+    }
+    secureStorage.saveDeviceIdentity(
+      current.copy(
+        pendingActivationChallengeId = null,
+        pendingActivationChallenge = null,
+        pendingActivationChallengeExpiresAtEpochMs = null,
+      ),
+    )
+  }
+
+  private fun selectCanonicalActivationPayload(
+    serverPayload: String?,
+    deviceId: String,
+    challengeId: String,
+    challenge: String,
+    timestampEpochMs: Long,
+    keyFingerprint: String,
+  ): String {
+    val trimmed = serverPayload?.trim()
+    val serverPayloadValid = !trimmed.isNullOrBlank() &&
+      trimmed.contains(deviceId) &&
+      (trimmed.contains(challengeId) || trimmed.contains(challenge))
+    return if (serverPayloadValid) {
+      trimmed!!
+    } else {
+      "ACTIVATE|$deviceId|$challengeId|$challenge|$timestampEpochMs|$keyFingerprint"
+    }
+  }
+
+  private fun signWithSingleRetry(canonicalPayload: String): String? {
+    repeat(2) {
+      val signed = runCatching { keyIdentityProvider.signCanonicalString(canonicalPayload) }.getOrNull()
+      if (!signed.isNullOrBlank()) return signed
+    }
+    return null
+  }
+
+  /**
+   * Requests a fresh activation challenge, trying alternate route conventions only when
+   * the backend router returns HTTP 404 (not "device not found"). Never fabricates a challenge.
+   */
+  private suspend fun requestActivationChallengeWithFallback(
+    api: SecurityApiService,
+    identity: DeviceIdentity,
+  ): Response<ActivationChallengeResponse> {
+    val request = ActivationChallengeRequest(
+      deviceId = identity.deviceId,
+      publicKeyFingerprint = identity.publicKeyFingerprint,
+    )
+    val primary = api.requestActivationChallenge(request)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(primary)) return primary
+
+    val altPost = api.requestActivationChallengeAltPost(request)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(altPost)) return altPost
+
+    val genericPost = api.requestDeviceChallengePost(request)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(genericPost)) return genericPost
+
+    val byPath = api.requestDeviceChallengeByPath(identity.deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byPath)) return byPath
+
+    val byActivationPath = api.requestActivationChallengeByPath(identity.deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byActivationPath)) return byActivationPath
+
+    val byQuery = api.requestActivationChallengeByQuery(identity.deviceId)
+    if (!ApiErrorMapper.isRouteNotFoundResponse(byQuery)) return byQuery
+
     return primary
   }
 
