@@ -30,66 +30,11 @@ jobs:
         working-directory: ${{ inputs.dir || '.' }}
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: gradle/actions/setup-gradle@v4
-
-      - name: Restore debug keystore
-        if: ${{ inputs.build_type == 'debug' }}
-        run: |
-          if [ -f debug.keystore ]; then
-            echo "debug.keystore already present."
-          elif [ -f debug.keystore.base64 ]; then
-            tr -d ' \t\r\n' < debug.keystore.base64 | base64 -d > debug.keystore
-            echo "Restored debug.keystore from debug.keystore.base64"
-          else
-            keytool -genkeypair -v -keystore debug.keystore \
-              -storepass android -alias androiddebugkey -keypass android \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
-            echo "Generated standard Android debug.keystore"
-          fi
-
-      - name: Prepare release signing config (from secrets or wevlo-signing)
-        if: ${{ inputs.build_type == 'release' }}
-        env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: |
-          P=wevlo-signing/keystore.properties
-          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ]; then
-            KS_FILE="$(pwd)/my-upload-key.jks"
-            printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d ' \t\r\n' | base64 -d > "$KS_FILE"
-            KEY_PASS="${RELEASE_KEY_PASSWORD:-$RELEASE_STORE_PASSWORD}"
-            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$RELEASE_STORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
-            echo "Loaded release keystore from GitHub Actions Secrets."
-          elif [ -f "$P" ]; then
-            prop() { grep -E "^$1=" "$P" | head -n1 | cut -d= -f2- | tr -d '\r'; }
-            KS_FILE="$(pwd)/wevlo-signing/$(basename "$(prop storeFile)")"
-            STORE_PASS="$(prop storePassword)"
-            KEY_PASS="$(prop keyPassword)"
-            [ -n "$KEY_PASS" ] || KEY_PASS="$STORE_PASS"
-            [ -n "$STORE_PASS" ] && echo "::add-mask::$STORE_PASS"
-            [ -n "$KEY_PASS" ] && echo "::add-mask::$KEY_PASS"
-            if [ ! -f "$KS_FILE" ]; then
-              echo "Keystore file $KS_FILE was not found."
-              exit 1
-            fi
-            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
-            echo "STORE_PASSWORD=$STORE_PASS" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
-            echo "Loaded release keystore configuration from $P."
-          elif [ ! -f my-upload-key.jks ] && [ -z "${KEYSTORE_PATH:-}" ]; then
-            echo "No release keystore configured. Set RELEASE_KEYSTORE_BASE64 / RELEASE_STORE_PASSWORD / RELEASE_KEY_PASSWORD secrets or run with build_type=debug."
-          fi
-
       - name: Build with Gradle
         env:
           FORMAT: ${{ inputs.format }}
@@ -104,27 +49,14 @@ jobs:
             *) T=":$MODULE:assemble$CAP :$MODULE:bundle$CAP" ;;
           esac
           $G --no-daemon $T
-
       - name: Collect outputs
         env:
           FORMAT: ${{ inputs.format }}
-          BUILD_TYPE: ${{ inputs.build_type }}
           MODULE: ${{ inputs.module }}
         run: |
           mkdir -p "$GITHUB_WORKSPACE/_wevlo_out"
-          if [ "$FORMAT" != aab ]; then
-            APK="$(find "$MODULE/build/outputs/apk/$BUILD_TYPE" -name '*.apk' 2>/dev/null | head -n1)"
-            [ -n "$APK" ] || APK="$(find "$MODULE/build/outputs/apk" -name '*.apk' | head -n1)"
-            [ -n "$APK" ] || { echo "No APK found under $MODULE/build/outputs/apk"; exit 1; }
-            cp "$APK" "$GITHUB_WORKSPACE/_wevlo_out/app.apk"
-          fi
-          if [ "$FORMAT" != apk ]; then
-            AAB="$(find "$MODULE/build/outputs/bundle/$BUILD_TYPE" -name '*.aab' 2>/dev/null | head -n1)"
-            [ -n "$AAB" ] || AAB="$(find "$MODULE/build/outputs/bundle" -name '*.aab' | head -n1)"
-            [ -n "$AAB" ] || { echo "No AAB found under $MODULE/build/outputs/bundle"; exit 1; }
-            cp "$AAB" "$GITHUB_WORKSPACE/_wevlo_out/app.aab"
-          fi
-
+          if [ "$FORMAT" != aab ]; then cp "$(find "$MODULE/build/outputs/apk" -name '*.apk' | head -n1)" "$GITHUB_WORKSPACE/_wevlo_out/app.apk"; fi
+          if [ "$FORMAT" != apk ]; then cp "$(find "$MODULE/build/outputs/bundle" -name '*.aab' | head -n1)" "$GITHUB_WORKSPACE/_wevlo_out/app.aab"; fi
       - name: Sign with your keystore (release builds)
         if: ${{ inputs.build_type == 'release' }}
         run: |
@@ -147,17 +79,6 @@ jobs:
           if [ -f "$OUT/app.aab" ]; then
             jarsigner -keystore "$KS" -storepass:env WV_STORE_PASS -keypass:env WV_KEY_PASS -sigalg SHA256withRSA -digestalg SHA-256 "$OUT/app.aab" "$ALIAS"
           fi
-
-      - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v4
-        if: ${{ inputs.build_type == 'debug' && inputs.format != 'aab' }}
-        with:
-          name: Cloud-Storage-Security-Debug-APK
-          path: ${{ inputs.dir && format('{0}/', inputs.dir) || '' }}${{ inputs.module }}/build/outputs/apk/debug/app-debug.apk
-          compression-level: 0
-          retention-days: 7
-          if-no-files-found: error
-
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.format != 'aab' }}
         with:
@@ -166,7 +87,6 @@ jobs:
           compression-level: 0
           retention-days: 3
           if-no-files-found: error
-
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.format != 'apk' }}
         with:
